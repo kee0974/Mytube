@@ -1,5 +1,5 @@
-const CACHE='mytube-shell-v3.6.1';
-const ASSETS=['./','./index.html','./ui-v3.css?v=3.6.0','./ui-v3.js?v=3.6.1','./db.js?v=3.6.0','./import-status.js?v=3.6.0','./thumbnails.js','./import-batch.js?v=3.6.0','./model.js?v=3.6.0','./model.js','./subtitles.js','./library-drag.js?v=3.6.0','./manifest.webmanifest','./icon-192.png','./icon-512.png'];
+const CACHE='mytube-shell-v3.7.0',AI_CACHE='mytube-ai-v1';
+const ASSETS=['./','./index.html','./ui-v3.css?v=3.6.0','./ui-v3.js?v=3.7.0','./transcribe-worker.js?v=3.7.0','./db.js?v=3.6.0','./import-status.js?v=3.6.0','./thumbnails.js','./import-batch.js?v=3.6.0','./model.js?v=3.6.0','./model.js','./subtitles.js','./library-drag.js?v=3.6.0','./manifest.webmanifest','./icon-192.png','./icon-512.png'];
 self.addEventListener('install',event=>event.waitUntil(caches.open(CACHE).then(cache=>cache.addAll(ASSETS)).then(()=>self.skipWaiting())));
 self.addEventListener('activate',event=>event.waitUntil((async()=>{for(const key of await caches.keys())if(key.startsWith('mytube-shell-')&&key!==CACHE)await caches.delete(key);await self.clients.claim();})()));
 let databasePromise;
@@ -19,7 +19,10 @@ async function serveMedia(request,id){
  const body=new ReadableStream({async pull(controller){try{if(position>range.end){controller.close();return;}const chunkSize=item.chunkSize||8*1024*1024;const index=Math.floor(position/chunkSize),offset=position%chunkSize;const source=legacy?legacy.slice(index*chunkSize,Math.min((index+1)*chunkSize,item.size)):(await read('chunks',[id,index]))?.data;if(cancelled)return;if(!source)throw new Error('Missing media chunk');const sourceSize=source instanceof ArrayBuffer?source.byteLength:source.size;const length=Math.min(sourceSize-offset,range.end-position+1);if(length<=0)throw new Error('Truncated media chunk');const bytes=new Uint8Array(source instanceof ArrayBuffer?source.slice(offset,offset+length):await source.slice(offset,offset+length).arrayBuffer());if(cancelled)return;controller.enqueue(bytes);position+=length;if(position>range.end)controller.close();}catch(e){if(!cancelled)controller.error(e);}},cancel(){cancelled=true;}});
  return new Response(body,{status:range.partial?206:200,headers});
 }
-self.addEventListener('fetch',event=>{const url=new URL(event.request.url),scope=new URL(self.registration.scope);if(!['GET','HEAD'].includes(event.request.method)||url.origin!==scope.origin||!url.pathname.startsWith(scope.pathname))return;
+self.addEventListener('fetch',event=>{const url=new URL(event.request.url),scope=new URL(self.registration.scope);
+ // Auto-subtitle library and AI runtime (pinned versions): keep a copy so they also work offline.
+ if(event.request.method==='GET'&&url.origin==='https://cdn.jsdelivr.net'&&/^\/npm\/(@huggingface\/transformers|onnxruntime-web)@[0-9]/.test(url.pathname)){event.respondWith((async()=>{const cache=await caches.open(AI_CACHE),hit=await cache.match(event.request);if(hit)return hit;const response=await fetch(event.request);if(response.ok)await cache.put(event.request,response.clone());return response;})());return;}
+if(!['GET','HEAD'].includes(event.request.method)||url.origin!==scope.origin||!url.pathname.startsWith(scope.pathname))return;
  const relative=url.pathname.slice(scope.pathname.length);
  if(relative==='__media_version__'){event.respondWith(Promise.resolve(new Response(null,{status:204,headers:{'X-MyTube-Media':'3','Cache-Control':'no-store'}})));return;}
  if(relative.startsWith('__media__/')){event.respondWith(serveMedia(event.request,decodeURIComponent(relative.slice(10))).catch(()=>new Response('Cannot read local media',{status:503})));return;}

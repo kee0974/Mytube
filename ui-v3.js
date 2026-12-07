@@ -303,8 +303,8 @@ $('protect').onclick=async()=>{try{const granted=await navigator.storage?.persis
 window.addEventListener('beforeunload',e=>{if(busy){e.preventDefault();e.returnValue='';}});
 let subtitleTarget=null;
 function subtitleMenu(x){
- if(!x)return;const body=actions('字幕 — '+x.name);const p=document.createElement('p');p.textContent=x.subtitles?.length?x.subtitles.length+'件の字幕を保存済みです。':'字幕データがありません。SRT／VTTを追加するか、時刻と文章を入力してください。自動文字起こしではありません。';body.append(p);
- body.append(button('SRT／VTTファイルを選ぶ',()=>{subtitleTarget=x;$('subtitle-file').click();}),button('字幕を手入力する',()=>editSubtitle(x)));
+ if(!x)return;const body=actions('字幕 — '+x.name);const p=document.createElement('p');p.textContent=x.subtitles?.length?x.subtitles.length+'件の字幕を保存済みです。':'字幕データがありません。自動で作るか、SRT／VTTを追加するか、時刻と文章を入力してください。';body.append(p);
+ body.append(button('自動で字幕を作る（試作）',()=>autoSubtitle(x)),button('SRT／VTTファイルを選ぶ',()=>{subtitleTarget=x;$('subtitle-file').click();}),button('字幕を手入力する',()=>editSubtitle(x)));
  if(x.subtitles?.length){body.append(button('字幕を表示 / 非表示',()=>{cc=!cc;$('cc').classList.toggle('on',cc);$('cc').setAttribute('aria-pressed',String(cc));$('actions').close();}),button('字幕を削除',async()=>{if(confirm('このファイルの字幕を削除しますか？')){await saveSubtitles(x,[]);$('actions').close();}}));}
 }
 async function saveSubtitles(x,cues){
@@ -315,6 +315,75 @@ function editSubtitle(x){
  const body=actions('字幕を追加');const inputs=[];
  for(const [label,value,type] of [['開始（秒）',String(Math.floor(item?.id===x.id?media.currentTime:0)),'number'],['終了（秒）',String(Math.floor(item?.id===x.id?media.currentTime:0)+5),'number'],['字幕の文章','','text']]){const l=document.createElement('label');l.textContent=label;const input=document.createElement(type==='text'?'textarea':'input');if(type!=='text'){input.type=type;input.min='0';input.step='.1';}input.value=value;input.setAttribute('aria-label',label);l.append(input);body.append(l);inputs.push(input);}
  body.append(button('保存',async()=>{const start=Number(inputs[0].value),end=Number(inputs[1].value),text=inputs[2].value.trim();if(!Number.isFinite(start)||!Number.isFinite(end)||start<0||end<=start||!text)throw Error('開始・終了時刻と字幕の文章を確認してください。');await saveSubtitles(x,[...(x.subtitles||[]),{start,end,text}].sort((a,b)=>a.start-b.start));$('actions').close();}));
+}
+// --- Auto subtitles (prototype) ---
+// The file is decoded to 16 kHz mono here, then Whisper runs in transcribe-worker.js on this device.
+const AUTO_SUBTITLE_MAX_BYTES=300*1024*1024,AUTO_SUBTITLE_MAX_SECONDS=90*60;
+let transcribing=false;
+$('actions').addEventListener('cancel',e=>{if(transcribing)e.preventDefault();});
+function autoSubtitle(x){
+ const body=actions('自動で字幕を作る（試作）');
+ const p=document.createElement('p');p.textContent='このiPadの中で音声を文字にします。動画・音声は外部へ送りません。初回だけAIのデータをダウンロードするため、通信できる場所で使ってください。処理には再生時間と同じかそれ以上かかることがあります。終わるまでこの画面を開いたままにしてください。';body.append(p);
+ if(x.subtitles?.length){const w=document.createElement('p');w.textContent='いまの字幕（'+x.subtitles.length+'件）は、完成した自動字幕で置き換えます。';body.append(w);}
+ if(x.size>AUTO_SUBTITLE_MAX_BYTES){const w=document.createElement('p');w.textContent='試作版は'+size(AUTO_SUBTITLE_MAX_BYTES)+'までのファイルに対応しています（このファイルは'+size(x.size)+'）。';body.append(w);return;}
+ body.append(button('速さ優先で作る（初回 約80MB）',()=>runAutoSubtitle(x,'fast')),button('精度優先で作る（初回 約250MB）',()=>runAutoSubtitle(x,'accurate')));
+}
+function resampleTo16k(buffer){
+ const channels=buffer.numberOfChannels,length=buffer.length,mono=new Float32Array(length);
+ for(let c=0;c<channels;c++){const d=buffer.getChannelData(c);for(let i=0;i<length;i++)mono[i]+=d[i]/channels;}
+ if(buffer.sampleRate===16000)return mono;
+ const ratio=buffer.sampleRate/16000,out=new Float32Array(Math.floor(length/ratio));
+ for(let i=0;i<out.length;i++){const from=Math.floor(i*ratio),to=Math.min(length,Math.floor((i+1)*ratio));let sum=0;for(let j=from;j<to;j++)sum+=mono[j];out[i]=to>from?sum/(to-from):0;}
+ return out;
+}
+async function speechSamples(x){
+ const blob=await db.blob(x.id);if(!blob)throw Error('保存データがありません。');
+ const bytes=await blob.arrayBuffer();
+ const AC=window.OfflineAudioContext||window.webkitOfflineAudioContext;if(!AC)throw Error('このブラウザでは音声を取り出せません。');
+ let decoded;
+ try{decoded=await new AC(1,1,16000).decodeAudioData(bytes.slice(0));}
+ catch{try{decoded=await new AC(1,1,44100).decodeAudioData(bytes);}catch{throw Error('このファイルから音声を取り出せませんでした。');}}
+ if(decoded.duration>AUTO_SUBTITLE_MAX_SECONDS)throw Error('試作版は'+(AUTO_SUBTITLE_MAX_SECONDS/60)+'分までの長さに対応しています。');
+ return resampleTo16k(decoded);
+}
+async function runAutoSubtitle(x,mode){
+ if(transcribing||busy)return;
+ const body=actions('自動で字幕を作る（試作）'),status=document.createElement('p'),stopButton=document.createElement('button');
+ status.setAttribute('role','status');stopButton.textContent='中止する';body.append(status,stopButton);
+ transcribing=true;busy=true;$('action-close').disabled=true;
+ let worker=null,wakeLock=null,cues=[],stopped=false;const started=performance.now();
+ const elapsed=()=>Math.floor((performance.now()-started)/1000)+'秒経過';
+ try{wakeLock=await navigator.wakeLock?.request?.('screen');}catch{/* Keeping the screen on is optional. */}
+ const finish=()=>{transcribing=false;busy=false;$('action-close').disabled=false;worker?.terminate();worker=null;wakeLock?.release?.().catch(()=>{});};
+ try{
+  await new Promise((resolve,reject)=>{
+   stopButton.onclick=()=>{stopped=true;resolve();};
+   status.textContent='音声を取り出しています…';
+   speechSamples(x).then(samples=>{
+    if(stopped)return;
+    const seconds=samples.length/16000;// samples is transferred to the worker below
+    worker=new Worker(new URL('./transcribe-worker.js?v=3.7.0',import.meta.url),{type:'module'});
+    worker.onerror=e=>reject(Error('文字起こしの準備に失敗しました。通信状態を確認してください。'+(e.message||'')));
+    worker.onmessage=({data})=>{
+     if(data.type==='load')status.textContent='AIを準備中'+(data.total?' '+Math.floor(data.loaded/data.total*100)+'%（'+size(data.loaded)+' / '+size(data.total)+'）':'…')+'。初回のみダウンロードします。';
+     else if(data.type==='progress'){cues=data.cues;status.textContent='文字起こし中 '+Math.floor(data.done/data.total*100)+'%（'+fmt(Math.min(data.done*30,seconds))+' / '+fmt(seconds)+'）· 字幕 '+cues.length+'件 · '+elapsed();}
+     else if(data.type==='done'){cues=data.cues;resolve();}
+     else if(data.type==='error')reject(Error('文字起こしに失敗しました。'+data.message));
+    };
+    status.textContent='AIを準備中…';
+    worker.postMessage({type:'run',mode,audio:samples},[samples.buffer]);
+   },reject);
+  });
+ }catch(e){finish();status.textContent=formatImportError(e);stopButton.remove();return;}
+ finish();stopButton.remove();
+ if(stopped){
+  status.textContent='中止しました。'+(cues.length?'途中までの字幕が'+cues.length+'件あります。':'');
+  if(cues.length)body.append(button('途中までの字幕を保存',async()=>{await saveSubtitles(x,cues);$('actions').close();notice(cues.length+'件の字幕を保存しました（途中まで）。');}));
+  return;
+ }
+ if(!cues.length){status.textContent='話し声を見つけられませんでした（'+elapsed()+'）。';return;}
+ await saveSubtitles(x,cues);
+ status.textContent=cues.length+'件の字幕を作って保存しました（'+elapsed()+'）。自動の字幕なので、間違いがあることがあります。';
 }
 $('subtitle-file').onchange=async e=>{const file=e.target.files[0],target=subtitleTarget;e.target.value='';if(!file||!target)return;try{if(file.size>5*1024*1024)throw Error('字幕ファイルは5MB以下で指定してください。');const cues=parseSubtitles(await file.text());await saveSubtitles(target,cues);$('actions').close();notice(cues.length+'件の字幕を保存しました。');}catch(e){error(e);}};
 let thumbnailTarget=null,thumbWorker=false;
