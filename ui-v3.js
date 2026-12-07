@@ -9,7 +9,7 @@ const $=id=>document.getElementById(id),audio=$('audio'),video=$('video'),ctx=$(
 const icons={volume:'<path d="M11 5 6 9H3v6h3l5 4Z M15 8a6 6 0 0 1 0 8M18 5a10 10 0 0 1 0 14"/>',mark:'<path d="M6 21V4m0 0c4-3 8 3 13 0v10c-5 3-9-3-13 0"/>',cc:'<rect x="2" y="5" width="20" height="14" rx="3"/><path d="M10 10a3 3 0 1 0 0 4M18 10a3 3 0 1 0 0 4"/>',play:'<path d="m8 5 11 7-11 7Z" fill="currentColor" stroke="none"/>',pause:'<path d="M8 5v14M16 5v14" stroke-width="4"/>',full:'<path d="M8 3H3v5m13-5h5v5M3 16v5h5m13-5v5h-5"/>',exit:'<path d="M3 8h5V3m8 0v5h5M8 21v-5H3m13 5v-5h5"/>'};
 const icon=(id,n)=>$(id).innerHTML='<svg viewBox="0 0 24 24" aria-hidden="true">'+icons[n]+'</svg>';
 icon('volbtn','volume');icon('mark','mark');icon('cc','cc');icon('play','play');icon('full','full');$('cc').classList.add('on');
-let page='home',stack=[],item=null,media=audio,ac,analyser,data,bins,raf=0,cc=true,dragging=false,gesture=null,lastTap=null,feedbackTimer;
+let page='home',stack=[],item=null,media=audio,ac,analyser,gain,data,bins,raf=0,cc=true,dragging=false,gesture=null,lastTap=null,feedbackTimer;
 let selecting=false;const selectedIds=new Set();
 let items=[],busy=false,offlineReady=false,libraryDrag=null,importController=null;
 const heights=new Float32Array(9);
@@ -39,7 +39,7 @@ function render(){
  const folder=items.find(x=>x.id===page);if(!playing&&page!=='home'&&!folder)page='home';
  $('back').hidden=page==='home';const previous=stack.at(-1);$('back').textContent='‹ '+(items.find(x=>x.id===previous)?.name||'ブラウズ');
  $('select-mode').hidden=playing||page==='home';$('select-mode').disabled=busy;$('select-mode').textContent=selecting?'完了':'選択';$('selection-tools').hidden=playing||!selecting;
- $('add').hidden=playing||selecting;$('add').disabled=busy;$('new-folder').hidden=playing||selecting||page==='home';$('new-folder').disabled=busy;
+ $('import-retry').hidden=playing||busy||!retryFiles.length;$('add').hidden=playing||selecting;$('add').disabled=busy;$('new-folder').hidden=playing||selecting||page==='home';$('new-folder').disabled=busy;
  $('crumbs').replaceChildren();const chain=ancestors(items,playing?page.parent:page==='home'?null:page);
  for(const node of [{id:'home',name:'ブラウズ'},...chain]){const b=document.createElement('button');b.textContent=node.name;b.dataset.folderId=node.id;b.disabled=busy;b.onclick=()=>go(node.id);$('crumbs').append(b);}
  if(playing){openPlayer(page);return;}item=null;for(const m of [audio,video]){if(m.getAttribute('src')){m.removeAttribute('src');m.load();}}$('library').replaceChildren();$('title').textContent=folder?.name||'ブラウズ';
@@ -88,7 +88,9 @@ function moveSelected(ids){
   body.append(commit);
  }show();
 }
-function graph(){if(ac)return;const AC=window.AudioContext||window.webkitAudioContext;if(!AC)return;ac=new AC();analyser=ac.createAnalyser();analyser.fftSize=2048;analyser.smoothingTimeConstant=.55;ac.createMediaElementSource(audio).connect(analyser);analyser.connect(ac.destination);data=new Float32Array(analyser.fftSize);bins=new Uint8Array(analyser.frequencyBinCount);}
+function graph(){if(ac)return;const AC=window.AudioContext||window.webkitAudioContext;if(!AC)return;ac=new AC();analyser=ac.createAnalyser();analyser.fftSize=2048;analyser.smoothingTimeConstant=.55;gain=ac.createGain();ac.createMediaElementSource(audio).connect(analyser);analyser.connect(gain);gain.connect(ac.destination);data=new Float32Array(analyser.fftSize);bins=new Uint8Array(analyser.frequencyBinCount);applyVolume();}
+// iOS ignores HTMLMediaElement.volume, so audio volume goes through a GainNode once Web Audio is active.
+function applyVolume(){const v=Number($('volume').value);if(media===audio&&gain){audio.volume=1;gain.gain.value=v;}else media.volume=v;}
 function getMarks(){return item?.marks||[];}
 let markQueue=Promise.resolve();
 function save(list){
@@ -105,13 +107,13 @@ function syncAudioArtwork(){
  art.hidden=!src;
  if(src){if(art.getAttribute('src')!==src)art.src=src;}else art.removeAttribute('src');
 }
-function openPlayer(x){item=x;notice('');$('title').textContent=x.name;$('count').textContent=x.type==='audio'?'音声':'ビデオ';media=x.type==='video'?video:audio;video.hidden=media!==video;$('visual').hidden=media===video;syncAudioArtwork();$('volbox').hidden=true;$('volbtn').setAttribute('aria-expanded','false');media.src=localMediaURL(x);media.volume=Number($('volume').value);media.load();heights.fill(0);dragging=false;$('seek').value=0;drawMarks();playState();fullState();draw();}
+function openPlayer(x){item=x;notice('');$('title').textContent=x.name;$('count').textContent=x.type==='audio'?'音声':'ビデオ';media=x.type==='video'?video:audio;video.hidden=media!==video;$('visual').hidden=media===video;syncAudioArtwork();$('volbox').hidden=true;$('volbtn').setAttribute('aria-expanded','false');media.src=localMediaURL(x);applyVolume();media.load();heights.fill(0);dragging=false;$('seek').value=0;drawMarks();playState();fullState();draw();}
 function draw(){if(!item)return;if(media===audio){ctx.clearRect(0,0,450,192);let rms=0;const bands=new Float32Array(9);if(analyser&&!media.paused){analyser.getFloatTimeDomainData(data);analyser.getByteFrequencyData(bins);for(const v of data)rms+=v*v;rms=Math.min(1,Math.sqrt(rms/data.length)*12);const step=ac.sampleRate/analyser.fftSize;for(let i=0;i<9;i++){const low=Math.max(1,Math.floor(100*Math.pow(1.55,i)/step)),high=Math.min(bins.length-1,Math.ceil(100*Math.pow(1.55,i+1)/step));for(let j=low;j<=high;j++)bands[i]=Math.max(bands[i],bins[j]/255);}}ctx.fillStyle='#fff';for(let i=0;i<9;i++){const target=rms*(.2+.8*bands[i]);heights[i]+=(target-heights[i])*.3;const h=24+heights[i]*145;ctx.beginPath();ctx.roundRect(22+i*47,(192-h)/2,30,h,15);ctx.fill();}}sync();raf=requestAnimationFrame(draw);}
 for(const m of [audio,video]){m.addEventListener('loadedmetadata',()=>{if(m===media){drawMarks();sync();}});for(const e of ['play','pause','ended'])m.addEventListener(e,()=>{if(m===media)playState();});m.addEventListener('error',()=>{if(m===media)notice(navigator.serviceWorker?.controller?'保存データを再生できませんでした。対応形式・保存内容を確認してください。元ファイルは削除しないでください。':'再生の準備中です。オンラインで一度再読み込みしてください。');});}
 async function togglePlayback(){if(!media.paused){media.pause();return;}try{if(media===audio){graph();if(ac)await ac.resume();}await media.play();}catch{notice('再生を開始できませんでした。もう一度押してください。');}}
 $('play').onclick=()=>{clearTimeout(tapTimer);lastTap=null;togglePlayback();};
 $('seek').oninput=()=>{dragging=true;seek(Number($('seek').value));};$('seek').onchange=()=>dragging=false;$('seek').onpointercancel=()=>dragging=false;
-$('volbtn').onclick=()=>{$('volbox').hidden=!$('volbox').hidden;$('volbtn').setAttribute('aria-expanded',String(!$('volbox').hidden));};$('volume').oninput=()=>media.volume=Number($('volume').value);
+$('volbtn').onclick=()=>{$('volbox').hidden=!$('volbox').hidden;$('volbtn').setAttribute('aria-expanded',String(!$('volbox').hidden));};$('volume').oninput=applyVolume;
 $('cc').onclick=()=>{if(!item?.subtitles?.length){subtitleMenu(item);return;}cc=!cc;$('cc').classList.toggle('on',cc);$('cc').setAttribute('aria-pressed',String(cc));$('cc').setAttribute('aria-label',cc?'字幕を非表示':'字幕を表示');if(cc&&!item?.subtitles?.length)notice('このファイルには字幕データがありません。自動文字起こしは未対応です。');};
 $('mark').onclick=()=>{if(!Number.isFinite(media.duration)||getMarks().some(m=>Math.abs(m.t-media.currentTime)<.25))return;save([...getMarks(),{id:Date.now()+'-'+Math.random().toString(36).slice(2),t:media.currentTime}]);};
 function fullState(){const on=!!document.fullscreenElement||$('screen').classList.contains('expanded');icon('full',on?'exit':'full');$('full').setAttribute('aria-label',on?'全画面を終了':'全画面表示');}
@@ -225,12 +227,14 @@ function confirmDeletion(roots,label){
   commit.disabled=true;cancel.disabled=true;$('action-close').disabled=true;busy=true;commit.textContent='保存データを削除中…';
   try{
    await markQueue;
-   for(const m of [audio,video]){m.pause();m.removeAttribute('src');m.load();}
+   // Keep the open player running when the file it plays is not being deleted.
+   const keepPlayer=typeof page==='object'&&!chosen.has(page.id);
+   if(!keepPlayer)for(const m of [audio,video]){m.pause();m.removeAttribute('src');m.load();}
    await db.remove([...chosen]);
    if(await db.remainingRecords([...chosen]))throw Error('保存データが残っています。もう一度削除してください。');
    for(const id of chosen){thumbQueue.delete(id);attemptedThumbs.delete(id);}
    items=await db.all();if(typeof page==='object'&&chosen.has(page.id))page=page.parent;
-   busy=false;selecting=false;selectedIds.clear();render();const result=actions('削除完了');const message=document.createElement('p');
+   busy=false;selecting=false;selectedIds.clear();if(!keepPlayer)render();const result=actions('削除完了');const message=document.createElement('p');
    message.textContent=selected.length+'項目（ファイル容量 '+size(bytes)+'）を削除しました。動画・音声の保存データ本体も残っていないことを確認しました。Safari全体の容量表示や実際の空き容量への反映は、ここでは確認できません。';result.append(message);
   }catch(e){p.textContent=formatImportError(e);commit.disabled=false;cancel.disabled=false;commit.textContent='もう一度削除する';}
   finally{busy=false;$('action-close').disabled=false;}
@@ -252,7 +256,7 @@ async function ensureMediaReader(){
 }
 let retryFiles=[],retryParent='home';
 async function importFiles(selection,parent=page){
- const list=Array.from(selection);if(busy||!list.length)return;
+ const list=Array.from(selection);if(busy||!list.length||typeof page==='object')return;
  busy=true;importController=new AbortController();retryParent=parent;retryFiles=[];render();
  $('import-status').hidden=false;$('import-cancel').hidden=false;$('import-retry').hidden=true;$('import-cancel').textContent='取り込みを中止';
  $('import-results').replaceChildren();let success=0;
@@ -271,7 +275,7 @@ async function importFiles(selection,parent=page){
    const type=ext==='mp4'?'video':'audio',destination=parent==='home'?type:parent;
    if(parent!=='home'&&items.find(x=>x.id===parent)?.root!==type)throw Error('対応する「ビデオ」または「音声」のフォルダに追加してください。');
    let usage;try{usage=await navigator.storage?.estimate?.();}catch{/* An unavailable estimate must not prevent saving. */}if(usage?.quota&&usage.quota-usage.usage<file.size*1.05)throw new DOMException('空き容量が足りません。','QuotaExceededError');
-   let name=file.name,index=2;while(items.some(x=>x.parent===destination&&x.name===name))name=file.name.replace(/\.(mp4|mp3)$/i,` (${index++}).$1`);
+   let name=file.name,index=2;while(items.some(x=>x.parent===destination&&x.name===name))name=file.name.replace(/(\.(?:mp4|mp3))?$/i,` (${index++})$1`);
    // Large files are saved first; thumbnail probing must not delay import.
    const entry={id:crypto.randomUUID(),name,parent:destination,root:type,type,size:file.size,mime:type==='video'?'video/mp4':'audio/mpeg',created:Date.now()};
    const saved=await db.add(entry,file,(bytes)=>{done=bytes;phase='write';display();},{signal:importController.signal,onRetry:(attempt,stage)=>{rows[i].textContent=file.name+' — '+stage+'を再試行中（'+attempt+'/2）';},onRead:()=>{phase='read';display();}});
