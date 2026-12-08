@@ -87,9 +87,35 @@ function moveSelected(ids){
   body.append(commit);
  }show();
 }
-function graph(){if(ac)return;const AC=window.AudioContext||window.webkitAudioContext;if(!AC)return;ac=new AC();analyser=ac.createAnalyser();analyser.fftSize=2048;analyser.smoothingTimeConstant=.55;gain=ac.createGain();audioSource=ac.createMediaElementSource(audio);audioSource.connect(analyser);analyser.connect(gain);gain.connect(ac.destination);data=new Float32Array(analyser.fftSize);bins=new Uint8Array(analyser.frequencyBinCount);applyVolume();}
-// iOS ignores HTMLMediaElement.volume, so audio volume goes through a GainNode once Web Audio is active.
-function applyVolume(){const v=Number($('volume').value);if(media===audio&&gain){audio.volume=1;gain.gain.value=v;}else media.volume=v;}
+// Audio and video both play through Web Audio once it has started (from a tap):
+// source → autoGain (raises quiet voices) → gain (your volume) → limiter → speakers.
+// iOS ignores HTMLMediaElement.volume, so this is also the only way to change volume there.
+let autoGain,levelNode,levelData,videoSource,boost=1,level=.07;
+let userVolume=Math.min(2,Math.max(0,Number(localStorage.getItem('mytube-volume')??.4)||0)),autoVolume=localStorage.getItem('mytube-auto-volume')!=='0';
+const AUTO_TARGET=.07,AUTO_MAX=8;
+function graph(){if(ac)return;const AC=window.AudioContext||window.webkitAudioContext;if(!AC)return;ac=new AC();analyser=ac.createAnalyser();analyser.fftSize=2048;analyser.smoothingTimeConstant=.55;
+ autoGain=ac.createGain();gain=ac.createGain();const limiter=ac.createDynamicsCompressor();limiter.threshold.value=-6;limiter.knee.value=0;limiter.ratio.value=20;limiter.attack.value=.003;limiter.release.value=.25;
+ levelNode=ac.createAnalyser();levelNode.fftSize=2048;levelData=new Float32Array(levelNode.fftSize);
+ audioSource=ac.createMediaElementSource(audio);videoSource=ac.createMediaElementSource(video);
+ audioSource.connect(analyser);analyser.connect(autoGain);videoSource.connect(autoGain);audioSource.connect(levelNode);videoSource.connect(levelNode);
+ autoGain.connect(gain);gain.connect(limiter);limiter.connect(ac.destination);
+ data=new Float32Array(analyser.fftSize);bins=new Uint8Array(analyser.frequencyBinCount);applyVolume();setInterval(autoLevel,100);}
+// Follows how loud the voice is (fast up, ~0.6×/s down, paused in near silence) and sets the
+// boost so it is heard at a steady level; never turns anything down.
+function autoLevel(){
+ if(!autoVolume||media.paused||!levelNode)return;
+ levelNode.getFloatTimeDomainData(levelData);let sum=0;for(const v of levelData)sum+=v*v;const r=Math.sqrt(sum/levelData.length);
+ if(r>level)level=.7*level+.3*r;else if(r>.002)level=Math.max(level*.95,AUTO_TARGET/AUTO_MAX);
+ const next=Math.min(AUTO_MAX,Math.max(1,AUTO_TARGET/level));
+ if(Math.abs(next-boost)>.02){boost=next;autoGain.gain.setTargetAtTime(boost,ac.currentTime,.3);showVolume();}
+}
+// The bar shows the volume you hear: your setting × the automatic boost.
+function showVolume(){if(document.activeElement!==$('volume'))$('volume').value=String(Math.min(2,userVolume*boost));$('volume-info').textContent=autoVolume&&boost>1.05?'小さい声を自動で '+boost.toFixed(1)+' 倍にしています':'';}
+function applyVolume(){
+ if(gain){audio.volume=1;video.volume=1;gain.gain.value=userVolume;}else media.volume=Math.min(1,userVolume);
+ if(!autoVolume&&boost!==1){boost=1;level=AUTO_TARGET;autoGain?.gain.setTargetAtTime(1,ac.currentTime,.1);}
+ showVolume();
+}
 function getMarks(){return item?.marks||[];}
 let markQueue=Promise.resolve();
 function save(list){
@@ -109,10 +135,11 @@ function syncAudioArtwork(){
 function openPlayer(x){item=x;resetLiveBuffer();notice(liveCrashed&&!live.on?'前回、自動字幕の準備中にページが読み込み直されたため、自動字幕をオフにしました。':'');$('title').textContent=x.name;$('count').textContent=x.type==='audio'?'音声':'ビデオ';media=x.type==='video'?video:audio;video.hidden=media!==video;$('visual').hidden=media===video;syncAudioArtwork();$('volbox').hidden=true;$('volbtn').setAttribute('aria-expanded','false');media.src=localMediaURL(x);applyVolume();media.load();heights.fill(0);dragging=false;$('seek').value=0;drawMarks();playState();fullState();draw();}
 function draw(){if(!item)return;if(media===audio){ctx.clearRect(0,0,450,192);let rms=0;const bands=new Float32Array(9);if(analyser&&!media.paused){analyser.getFloatTimeDomainData(data);analyser.getByteFrequencyData(bins);for(const v of data)rms+=v*v;rms=Math.min(1,Math.sqrt(rms/data.length)*12);const step=ac.sampleRate/analyser.fftSize;for(let i=0;i<9;i++){const low=Math.max(1,Math.floor(100*Math.pow(1.55,i)/step)),high=Math.min(bins.length-1,Math.ceil(100*Math.pow(1.55,i+1)/step));for(let j=low;j<=high;j++)bands[i]=Math.max(bands[i],bins[j]/255);}}ctx.fillStyle='#fff';for(let i=0;i<9;i++){const target=rms*(.2+.8*bands[i]);heights[i]+=(target-heights[i])*.3;const h=24+heights[i]*145;ctx.beginPath();ctx.roundRect(22+i*47,(192-h)/2,30,h,15);ctx.fill();}}sync();raf=requestAnimationFrame(draw);}
 for(const m of [audio,video]){m.addEventListener('loadedmetadata',()=>{if(m===media){drawMarks();sync();}});for(const e of ['play','pause','ended'])m.addEventListener(e,()=>{if(m===media)playState();});m.addEventListener('error',()=>{if(m===media)notice(navigator.serviceWorker?.controller?'保存データを再生できませんでした。対応形式・保存内容を確認してください。元ファイルは削除しないでください。':'再生の準備中です。オンラインで一度再読み込みしてください。');});}
-async function togglePlayback(){if(!media.paused){media.pause();return;}try{if(media===audio)graph();if(ac)ac.resume();const playing=media.play();ensureLive();await playing;}catch{notice('再生を開始できませんでした。もう一度押してください。');}}
+async function togglePlayback(){if(!media.paused){media.pause();return;}try{graph();if(ac)ac.resume();const playing=media.play();ensureLive();await playing;}catch{notice('再生を開始できませんでした。もう一度押してください。');}}
 $('play').onclick=()=>{clearTimeout(tapTimer);lastTap=null;togglePlayback();};
 $('seek').oninput=()=>{dragging=true;seek(Number($('seek').value));};$('seek').onchange=()=>dragging=false;$('seek').onpointercancel=()=>dragging=false;
-$('volbtn').onclick=()=>{$('volbox').hidden=!$('volbox').hidden;$('volbtn').setAttribute('aria-expanded',String(!$('volbox').hidden));};$('volume').oninput=applyVolume;
+$('volbtn').onclick=()=>{$('volbox').hidden=!$('volbox').hidden;$('volbtn').setAttribute('aria-expanded',String(!$('volbox').hidden));};$('volume').oninput=()=>{userVolume=Number($('volume').value)/boost;localStorage.setItem('mytube-volume',String(userVolume));applyVolume();};$('volume').onchange=()=>$('volume').blur();
+$('auto-volume').checked=autoVolume;$('auto-volume').onchange=()=>{autoVolume=$('auto-volume').checked;localStorage.setItem('mytube-auto-volume',autoVolume?'1':'0');applyVolume();};
 $('mark').onclick=()=>{if(!Number.isFinite(media.duration)||getMarks().some(m=>Math.abs(m.t-media.currentTime)<.25))return;save([...getMarks(),{id:Date.now()+'-'+Math.random().toString(36).slice(2),t:media.currentTime}]);};
 function fullState(){const on=!!document.fullscreenElement||$('screen').classList.contains('expanded');icon('full',on?'exit':'full');$('full').setAttribute('aria-label',on?'全画面を終了':'全画面表示');}
 $('full').onclick=async()=>{const s=$('screen');try{if(document.fullscreenElement)await document.exitFullscreen();else if(s.classList.contains('expanded')){s.classList.remove('expanded');document.body.style.overflow='';}else{try{if(!s.requestFullscreen)throw Error();await s.requestFullscreen();}catch{s.classList.add('expanded');document.body.style.overflow='hidden';}}}catch{notice('全画面を切り替えられませんでした。');}fullState();};
@@ -310,7 +337,7 @@ const LIVE_BATCH=0.1,LIVE_LOADING='mytube-live-loading';
 const liveCrashed=localStorage.getItem(LIVE_LOADING)==='1';
 if(liveCrashed){localStorage.removeItem(LIVE_LOADING);localStorage.setItem('mytube-live-captions','0');}
 const live={on:localStorage.getItem('mytube-live-captions')==='1',worker:null,ready:false,generation:0,
- batch:[],batchLength:0,rate:48000,partial:'',done:'',doneUntil:0,status:'',capture:null,videoSource:null};
+ batch:[],batchLength:0,rate:48000,partial:'',done:'',doneUntil:0,status:'',capture:null};
 function setLiveButton(){cc=live.on;$('cc').classList.toggle('on',live.on);$('cc').setAttribute('aria-pressed',String(live.on));$('cc').setAttribute('aria-label',live.on?'自動字幕をオフにする':'自動字幕をオンにする');$('cc').title=live.on?'自動字幕：オン':'自動字幕：オフ';}
 setLiveButton();
 function resetLiveBuffer(){live.generation++;live.batch=[];live.batchLength=0;live.partial='';live.done='';live.doneUntil=0;live.worker?.postMessage({type:'reset',gen:live.generation});}
@@ -321,19 +348,18 @@ function liveCaption(){
 }
 async function setupCapture(){
  graph();if(!ac)throw Error('このブラウザでは自動字幕を使えません。');
- if(!live.videoSource){live.videoSource=ac.createMediaElementSource(video);live.videoSource.connect(ac.destination);}
  if(live.capture)return;
  if(!ac.audioWorklet)throw Error('このブラウザでは自動字幕を使えません。');
  const code="class C extends AudioWorkletProcessor{process(inputs){const ch=inputs[0];if(ch&&ch.length&&ch[0].length){const n=ch[0].length,m=new Float32Array(n);for(const c of ch)for(let k=0;k<n;k++)m[k]+=c[k]/ch.length;this.port.postMessage(m,[m.buffer]);}return true;}}registerProcessor('mytube-capture',C);";
  const url=URL.createObjectURL(new Blob([code],{type:'text/javascript'}));
  try{await ac.audioWorklet.addModule(url);}finally{URL.revokeObjectURL(url);}
  const node=new AudioWorkletNode(ac,'mytube-capture'),silent=ac.createGain();silent.gain.value=0;node.connect(silent);silent.connect(ac.destination);
- audioSource.connect(node);live.videoSource.connect(node);node.port.onmessage=e=>onLiveFrame(e.data);
+ audioSource.connect(node);videoSource.connect(node);node.port.onmessage=e=>onLiveFrame(e.data);
  live.rate=ac.sampleRate;live.capture=node;
 }
 function liveWorker(){
  if(live.worker)return live.worker;
- const w=new Worker(new URL('./transcribe-worker.js?v=3.11.2',import.meta.url),{type:'module'});
+ const w=new Worker(new URL('./transcribe-worker.js?v=3.12.0',import.meta.url),{type:'module'});
  w.onerror=()=>{localStorage.removeItem(LIVE_LOADING);stopLiveWorker();live.status='自動字幕を準備できませんでした。通信状態を確認して、字幕ボタンを押し直してください。';};
  w.onmessage=({data})=>{
   if(data.type==='load')live.status='自動字幕を準備中'+(data.total?' '+Math.floor(data.loaded/data.total*100)+'%（初回のみ '+size(data.total)+' をダウンロード）':'…');
