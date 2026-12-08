@@ -300,33 +300,25 @@ $('import-retry').onclick=()=>importFiles(retryFiles,retryParent).catch(error);
 $('protect').onclick=async()=>{try{const granted=await navigator.storage?.persist?.();$('storage-info').textContent=granted?'保存保護が許可されました。Webサイトデータの手動削除は防げません。':'この環境では保存保護が許可されませんでした。元ファイルは別にも保管してください。';}catch(e){error(e);}};
 window.addEventListener('beforeunload',e=>{if(busy){e.preventDefault();e.returnValue='';}});
 // --- Live captions ---
-// One tap on the 字幕 button: the audio that is playing is tapped from Web Audio and
-// transcribed on this device (transcribe-worker.js, ReazonSpeech). The phrase being spoken is
-// re-recognised every ~0.4 s so words appear as they are said; at each pause the phrase is
-// finished and moves up a line. Nothing is saved.
-const LIVE_STEP=0.4,LIVE_PAUSE=0.6,LIVE_MAX_PHRASE=10,LIVE_SPEECH_LEVEL=0.008,LIVE_LOADING='mytube-live-loading';
+// One tap on the 字幕 button: the audio that is playing is tapped from Web Audio and streamed
+// to transcribe-worker.js, which finds each utterance and transcribes it on this device
+// (ReazonSpeech). Words appear as they are said; when the speaker pauses the line is finished
+// and moves up. Nothing is saved.
+const LIVE_BATCH=0.1,LIVE_LOADING='mytube-live-loading';
 // If the page was reloaded while the model was loading (Safari ran out of memory), do not
 // start loading again on the next play: turn captions off and say why.
 const liveCrashed=localStorage.getItem(LIVE_LOADING)==='1';
 if(liveCrashed){localStorage.removeItem(LIVE_LOADING);localStorage.setItem('mytube-live-captions','0');}
-const live={on:localStorage.getItem('mytube-live-captions')==='1',worker:null,ready:false,pending:false,generation:0,phrase:0,
- chunks:[],length:0,silent:0,speech:false,sentLength:0,finals:[],rate:48000,partial:'',done:'',doneUntil:0,status:'',capture:null,videoSource:null};
+const live={on:localStorage.getItem('mytube-live-captions')==='1',worker:null,ready:false,generation:0,
+ batch:[],batchLength:0,rate:48000,partial:'',done:'',doneUntil:0,status:'',capture:null,videoSource:null};
 function setLiveButton(){cc=live.on;$('cc').classList.toggle('on',live.on);$('cc').setAttribute('aria-pressed',String(live.on));$('cc').setAttribute('aria-label',live.on?'自動字幕をオフにする':'自動字幕をオンにする');$('cc').title=live.on?'自動字幕：オン':'自動字幕：オフ';}
 setLiveButton();
-function resetLiveBuffer(){live.generation++;live.phrase++;live.chunks=[];live.length=0;live.silent=0;live.speech=false;live.sentLength=0;live.finals=[];live.partial='';live.done='';live.doneUntil=0;}
+function resetLiveBuffer(){live.generation++;live.batch=[];live.batchLength=0;live.partial='';live.done='';live.doneUntil=0;live.worker?.postMessage({type:'reset',gen:live.generation});}
 function liveCaption(){
  if(!live.on)return '';if(live.status)return live.status;
  const lines=[];if(live.done&&performance.now()<live.doneUntil)lines.push(live.done);if(live.partial)lines.push(live.partial);
  return lines.map(s=>s.length>48?'…'+s.slice(-47):s).join('\n');
 }
-function toRate16k(samples,rate){
- if(rate===16000)return samples;
- const ratio=rate/16000,out=new Float32Array(Math.floor(samples.length/ratio));
- for(let i=0;i<out.length;i++){const from=Math.floor(i*ratio),to=Math.min(samples.length,Math.floor((i+1)*ratio));let sum=0;for(let j=from;j<to;j++)sum+=samples[j];out[i]=to>from?sum/(to-from):0;}
- return out;
-}
-function rms(samples){let sum=0;for(let i=0;i<samples.length;i++)sum+=samples[i]*samples[i];return Math.sqrt(sum/Math.max(1,samples.length));}
-function phraseAudio(){const raw=new Float32Array(live.length);let offset=0;for(const c of live.chunks){raw.set(c,offset);offset+=c.length;}return toRate16k(raw,live.rate);}
 async function setupCapture(){
  graph();if(!ac)throw Error('このブラウザでは自動字幕を使えません。');
  if(!live.videoSource){live.videoSource=ac.createMediaElementSource(video);live.videoSource.connect(ac.destination);}
@@ -341,47 +333,27 @@ async function setupCapture(){
 }
 function liveWorker(){
  if(live.worker)return live.worker;
- const w=new Worker(new URL('./transcribe-worker.js?v=3.10.0',import.meta.url),{type:'module'});
+ const w=new Worker(new URL('./transcribe-worker.js?v=3.11.0',import.meta.url),{type:'module'});
  w.onerror=()=>{localStorage.removeItem(LIVE_LOADING);stopLiveWorker();live.status='自動字幕を準備できませんでした。通信状態を確認して、字幕ボタンを押し直してください。';};
  w.onmessage=({data})=>{
   if(data.type==='load')live.status='自動字幕を準備中'+(data.total?' '+Math.floor(data.loaded/data.total*100)+'%（初回のみ '+size(data.total)+' をダウンロード）':'…');
-  else if(data.type==='ready'){localStorage.removeItem(LIVE_LOADING);live.ready=true;live.status='';pumpLive();}
-  else if(data.type==='text'){
-   live.pending=false;
-   const [generation,phrase]=data.id;
-   if(generation===live.generation){
-    if(data.final){if(data.text){live.done=data.text;live.doneUntil=performance.now()+5000;}if(phrase===live.phrase-1||!live.speech)live.partial='';}
-    else if(phrase===live.phrase)live.partial=data.text;
-   }
-   pumpLive();
+  else if(data.type==='ready'){localStorage.removeItem(LIVE_LOADING);live.ready=true;live.status='';w.postMessage({type:'reset',gen:live.generation});}
+  else if(data.type==='text'&&data.gen===live.generation){
+   if(data.final){if(data.text){live.done=data.text;live.doneUntil=performance.now()+5000;}live.partial='';}
+   else live.partial=data.text;
   }
-  else if(data.type==='error'){live.pending=false;if(!live.ready){localStorage.removeItem(LIVE_LOADING);stopLiveWorker();live.status='自動字幕を準備できませんでした：'+data.message;}else pumpLive();}
+  else if(data.type==='error'&&!live.ready){localStorage.removeItem(LIVE_LOADING);stopLiveWorker();live.status='自動字幕を準備できませんでした：'+data.message;}
  };
  live.worker=w;return w;
 }
-function stopLiveWorker(){live.worker?.terminate();live.worker=null;live.ready=false;live.pending=false;}
+function stopLiveWorker(){live.worker?.terminate();live.worker=null;live.ready=false;}
 function onLiveFrame(frame){
- if(!live.on||!live.worker||!item||media.paused||media.seeking||gesture?.active)return;
- const speaking=rms(frame)>LIVE_SPEECH_LEVEL;
- if(!live.length&&!speaking)return;// skip silence before a phrase
- live.chunks.push(frame);live.length+=frame.length;
- if(speaking){live.silent=0;live.speech=true;}else live.silent+=frame.length;
- // A pause (or a very long phrase) finishes the phrase; it is recognised once more in full.
- if(live.speech&&(live.silent/live.rate>=LIVE_PAUSE||live.length/live.rate>=LIVE_MAX_PHRASE)){
-  live.finals.push({id:[live.generation,live.phrase],audio:phraseAudio()});
-  live.phrase++;live.chunks=[];live.length=0;live.silent=0;live.speech=false;live.sentLength=0;
- }
- pumpLive();
-}
-function pumpLive(){
- if(!live.on||!live.ready||live.pending||!live.worker)return;
- // Finished phrases first; drop old ones if recognition falls behind.
- while(live.finals.length>2)live.finals.shift();
- const final=live.finals.shift();
- if(final){live.pending=true;live.worker.postMessage({type:'decode',id:final.id,final:true,audio:final.audio},[final.audio.buffer]);return;}
- if(!live.speech||(live.length-live.sentLength)/live.rate<LIVE_STEP)return;
- const pcm=phraseAudio();live.sentLength=live.length;live.pending=true;
- live.worker.postMessage({type:'decode',id:[live.generation,live.phrase],final:false,audio:pcm},[pcm.buffer]);
+ if(!live.on||!live.ready||!item||media.paused||media.seeking||gesture?.active)return;
+ live.batch.push(frame);live.batchLength+=frame.length;
+ if(live.batchLength<live.rate*LIVE_BATCH)return;
+ const pcm=new Float32Array(live.batchLength);let offset=0;for(const c of live.batch){pcm.set(c,offset);offset+=c.length;}
+ live.batch=[];live.batchLength=0;
+ live.worker.postMessage({type:'audio',gen:live.generation,rate:live.rate,pcm},[pcm.buffer]);
 }
 // Called from a tap (button or play), so Web Audio may start here.
 async function ensureLive(){

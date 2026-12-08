@@ -1,8 +1,11 @@
-// Live captions engine: ReazonSpeech (Japanese, k2 zipformer transducer, int8, Apache-2.0)
-// run with onnxruntime-web on the CPU. Unlike Whisper it writes what it hears instead of
-// rewriting it into a plausible sentence, and it is fast enough to re-run on the phrase
-// being spoken every fraction of a second. Audio never leaves the device; the model is
-// downloaded once into the app's cache (アプリ情報 can delete it).
+// Live captions engine, run on the CPU with onnxruntime-web. The page streams the playing
+// audio here; Silero VAD (silero_vad.onnx, MIT) finds where each utterance starts and ends,
+// and ReazonSpeech (Japanese k2 zipformer transducer, int8, Apache-2.0) writes what is said.
+// The utterance being spoken is re-recognised every 0.4 s so words appear as they are said.
+// Cutting at real pauses, with a little audio before the onset and silence around each piece,
+// matters a lot: the model drops words at the edges of what it is given and when several
+// sentences are run together. Audio never leaves the device; the models are downloaded once
+// into the app's cache (アプリ情報 can delete them).
 import * as ort from 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/ort.wasm.min.mjs';
 ort.env.wasm.numThreads=1;// GitHub Pages is not cross-origin isolated, so no threads
 ort.env.wasm.wasmPaths='https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/';
@@ -49,8 +52,8 @@ function fbank(samples){
 }
 
 // ---- Model download (with progress, cached) and sessions
-async function fetchCached(name,onBytes){
- const url=MODEL_BASE+name,cache=await caches.open(CACHE);
+async function fetchCached(url,onBytes){
+ const cache=await caches.open(CACHE);
  const hit=await cache.match(url);if(hit){const b=await hit.arrayBuffer();onBytes(b.byteLength,b.byteLength);return b;}
  const res=await fetch(url);if(!res.ok)throw Error('AIのデータをダウンロードできませんでした（'+res.status+'）。');
  const total=Number(res.headers.get('content-length'))||0,reader=res.body.getReader(),parts=[];let got=0;
@@ -59,25 +62,29 @@ async function fetchCached(name,onBytes){
  await cache.put(url,new Response(blob,{headers:{'content-length':String(blob.size)}}));
  return blob.arrayBuffer();
 }
+const VAD_URL=new URL('./silero_vad.onnx',import.meta.url).href;
 let model=null;
 async function load(){
- const sizes={encoder:154670139,decoder:2959337,joiner:2696970,tokens:45754},got={};
+ const sizes={vad:643854,encoder:154670139,decoder:2959337,joiner:2696970,tokens:45754},got={};
  const report=()=>{let loaded=0,total=0;for(const k in sizes){loaded+=got[k]||0;total+=sizes[k];}self.postMessage({type:'load',loaded,total});};
  const opts={executionProviders:['wasm'],graphOptimizationLevel:'all'};
- const tokensText=new TextDecoder().decode(await fetchCached(FILES.tokens,(n)=>{got.tokens=n;report();}));
+ const tokensText=new TextDecoder().decode(await fetchCached(MODEL_BASE+FILES.tokens,(n)=>{got.tokens=n;report();}));
  const tokens=[];for(const line of tokensText.split('\n')){const m=line.match(/^(.*)[\t ](\d+)$/);if(m)tokens[Number(m[2])]=m[1];}
  // One model at a time keeps the peak memory down on iPad.
- const decoder=await ort.InferenceSession.create(new Uint8Array(await fetchCached(FILES.decoder,(n)=>{got.decoder=n;report();})),opts);
- const joiner=await ort.InferenceSession.create(new Uint8Array(await fetchCached(FILES.joiner,(n)=>{got.joiner=n;report();})),opts);
- let encoderBytes=await fetchCached(FILES.encoder,(n)=>{got.encoder=n;report();});
+ const vad=await ort.InferenceSession.create(new Uint8Array(await fetchCached(VAD_URL,(n)=>{got.vad=n;report();})),opts);
+ const decoder=await ort.InferenceSession.create(new Uint8Array(await fetchCached(MODEL_BASE+FILES.decoder,(n)=>{got.decoder=n;report();})),opts);
+ const joiner=await ort.InferenceSession.create(new Uint8Array(await fetchCached(MODEL_BASE+FILES.joiner,(n)=>{got.joiner=n;report();})),opts);
+ let encoderBytes=await fetchCached(MODEL_BASE+FILES.encoder,(n)=>{got.encoder=n;report();});
  const encoder=await ort.InferenceSession.create(new Uint8Array(encoderBytes),opts);encoderBytes=null;
- return {encoder,decoder,joiner,tokens};
+ return {vad,encoder,decoder,joiner,tokens};
 }
 
 // ---- Greedy transducer search
+const PAD=new Float32Array(SR*0.3);// silence around each piece: the model keeps its edge words
 async function decoderOut(m,context){return (await m.decoder.run({y:new ort.Tensor('int64',BigInt64Array.from(context.map(BigInt)),[1,CONTEXT])})).decoder_out;}
-async function recognize(m,samples){
- if(samples.length<SR*0.3)return '';
+async function recognize(m,speech){
+ if(speech.length<SR*0.3)return '';
+ const samples=new Float32Array(speech.length+2*PAD.length);samples.set(speech,PAD.length);
  const feats=fbank(samples);
  const enc=await m.encoder.run({x:new ort.Tensor('float32',feats.data,[1,feats.frames,NB]),x_lens:new ort.Tensor('int64',BigInt64Array.from([BigInt(feats.frames)]),[1])});
  const out=enc.encoder_out,T=Number(enc.encoder_out_lens.data[0]),D=out.dims[2],data=out.data;
@@ -91,14 +98,83 @@ async function recognize(m,samples){
  return hyp.map(id=>m.tokens[id]).filter(s=>s&&!/^<.*>$/.test(s)).join('');
 }
 
+// ---- Streaming resampler to 16 kHz: windowed-sinc low-pass, then linear interpolation.
+function makeResampler(rate){
+ if(rate===SR)return x=>x;
+ const N=63,fc=7600/rate,h=new Float32Array(N);let sum=0;
+ for(let i=0;i<N;i++){const k=i-(N-1)/2,w=0.42-0.5*Math.cos(2*Math.PI*i/(N-1))+0.08*Math.cos(4*Math.PI*i/(N-1));h[i]=(k?Math.sin(2*Math.PI*fc*k)/(Math.PI*k):2*fc)*w;sum+=h[i];}
+ for(let i=0;i<N;i++)h[i]/=sum;
+ const step=rate/SR;let hist=new Float32Array(N-1),filtered=new Float32Array(0),pos=0;
+ return x=>{
+  const input=new Float32Array(hist.length+x.length);input.set(hist);input.set(x,hist.length);
+  const f=new Float32Array(filtered.length+x.length);f.set(filtered);
+  for(let n=0;n<x.length;n++){let acc=0;for(let k=0;k<N;k++)acc+=h[k]*input[n+k];f[filtered.length+n]=acc;}
+  hist=input.slice(input.length-(N-1));
+  const out=[];while(pos+1<f.length){const i=Math.floor(pos),t=pos-i;out.push(f[i]*(1-t)+f[i+1]*t);pos+=step;}
+  const used=Math.floor(pos);filtered=f.slice(used);pos-=used;
+  return Float32Array.from(out);
+ };
+}
+
+// ---- Utterances: Silero VAD on 32 ms windows.
+const WIN=512,ON=0.5,OFF=0.35,END_SILENCE=0.3,PRE_ROLL=0.3,MAX_UTTERANCE=8,STEP=0.4;
+const S={gen:0,resample:null,rate:0,input:[],inputLength:0,h:null,c:null,speaking:false,windows:[],probs:[],silent:0,ring:[],finals:[],sentWindows:0,busy:false};
+function resetStream(gen){
+ Object.assign(S,{gen,resample:null,rate:0,input:[],inputLength:0,h:new Float32Array(128),c:new Float32Array(128),speaking:false,windows:[],probs:[],silent:0,ring:[],finals:[],sentWindows:0});
+}
+resetStream(0);
+const join=ws=>{let n=0;for(const w of ws)n+=w.length;const a=new Float32Array(n);n=0;for(const w of ws){a.set(w,n);n+=w.length;}return a;};
+async function vadStep(m,w){
+ const r=await m.vad.run({x:new ort.Tensor('float32',w,[1,WIN]),h:new ort.Tensor('float32',S.h,[2,1,64]),c:new ort.Tensor('float32',S.c,[2,1,64])});
+ return r;
+}
+function finish(ws){S.finals.push(join(ws));while(S.finals.length>2)S.finals.shift();}// drop old ones if behind
+async function runVad(m){
+ const gen=S.gen;
+ while(S.inputLength>=WIN){
+  const all=join(S.input),w=all.slice(0,WIN);S.input=[all.subarray(WIN)];S.inputLength-=WIN;
+  const r=await vadStep(m,w);if(gen!==S.gen)return;
+  S.h=r.new_h.data;S.c=r.new_c.data;const p=r.prob.data[0];
+  if(!S.speaking){
+   S.ring.push(w);if(S.ring.length>Math.ceil(PRE_ROLL*SR/WIN)+1)S.ring.shift();
+   if(p>ON){S.speaking=true;S.windows=S.ring;S.probs=S.ring.map(()=>1);S.ring=[];S.silent=0;S.sentWindows=0;}
+   continue;
+  }
+  S.windows.push(w);S.probs.push(p);S.silent=p<OFF?S.silent+1:0;
+  if(S.silent*WIN/SR>=END_SILENCE){finish(S.windows);S.speaking=false;S.windows=[];S.probs=[];}
+  else if(S.windows.length*WIN/SR>=MAX_UTTERANCE){
+   // Too long without a pause: cut at the quietest point of the last 3 s.
+   const from=S.windows.length-Math.round(3*SR/WIN);let k=from;for(let i=from;i<S.probs.length-3;i++)if(S.probs[i]<S.probs[k])k=i;
+   finish(S.windows.slice(0,k+1));S.windows=S.windows.slice(k+1);S.probs=S.probs.slice(k+1);S.sentWindows=0;
+  }
+ }
+}
+async function pump(){
+ if(S.busy||!model)return;S.busy=true;
+ try{
+  for(;;){
+   const gen=S.gen;await runVad(model);if(gen!==S.gen)continue;
+   const final=S.finals.shift();
+   if(final){const text=await recognize(model,final);if(gen===S.gen)self.postMessage({type:'text',gen,final:true,text});continue;}
+   if(S.speaking&&(S.windows.length-S.sentWindows)*WIN/SR>=STEP){
+    S.sentWindows=S.windows.length;const text=await recognize(model,join(S.windows));
+    if(gen===S.gen)self.postMessage({type:'text',gen,final:false,text});continue;
+   }
+   if(S.inputLength<WIN)break;
+  }
+ }finally{S.busy=false;}
+}
+
 let loading=null;
 self.onmessage=async({data})=>{
  try{
   if(data?.type==='init'){loading??=load();model=await loading;self.postMessage({type:'ready'});}
-  else if(data?.type==='decode'){
-   loading??=load();model=await loading;
-   const started=performance.now(),text=await recognize(model,data.audio);
-   self.postMessage({type:'text',id:data.id,final:!!data.final,text,ms:performance.now()-started});
+  else if(data?.type==='reset')resetStream(data.gen);
+  else if(data?.type==='audio'&&model){
+   if(data.gen!==S.gen)resetStream(data.gen);
+   if(!S.resample||S.rate!==data.rate){S.resample=makeResampler(data.rate);S.rate=data.rate;}
+   const x=S.resample(data.pcm);S.input.push(x);S.inputLength+=x.length;
+   pump().catch(e=>self.postMessage({type:'error',message:String(e?.message||e)}));
   }
- }catch(e){loading=null;self.postMessage({type:'error',id:data?.id,message:String(e?.message||e)});}
+ }catch(e){loading=null;S.busy=false;self.postMessage({type:'error',message:String(e?.message||e)});}
 };
