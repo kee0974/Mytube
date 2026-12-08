@@ -117,8 +117,8 @@ function makeResampler(rate){
 }
 
 // ---- Utterances: Silero VAD on 32 ms windows.
-const LEVEL=.07,WIN=512,ON=0.5,OFF=0.35,END_SILENCE=0.3,PRE_ROLL=0.3,MAX_UTTERANCE=8,STEP=0.4;
-const S={gen:0,resample:null,rate:0,input:[],inputLength:0,h:null,c:null,speaking:false,windows:[],probs:[],silent:0,ring:[],finals:[],sentWindows:0,busy:false,level:0};
+const LEVEL=.07,WIN=512,ON=0.3,OFF=0.2,END_SILENCE=0.3,PRE_ROLL=0.3,MAX_UTTERANCE=8,STEP=0.4;
+const S={gen:0,resample:null,rate:0,input:[],inputLength:0,h:null,c:null,speaking:false,windows:[],probs:[],silent:0,ring:[],finals:[],sentWindows:0,busy:false,level:0,partialCost:0};
 function resetStream(gen){
  Object.assign(S,{gen,resample:null,rate:0,input:[],inputLength:0,h:new Float32Array(128),c:new Float32Array(128),speaking:false,windows:[],probs:[],silent:0,ring:[],finals:[],sentWindows:0,level:LEVEL});
 }
@@ -158,11 +158,14 @@ async function pump(){
  if(S.busy||!model)return;S.busy=true;
  try{
   for(;;){
-   const gen=S.gen;await runVad(model);if(gen!==S.gen)continue;
+   // Audio that piled up while busy means the device is behind: then only finish lines.
+   const gen=S.gen,behind=S.inputLength>SR*0.5;await runVad(model);if(gen!==S.gen)continue;
    const final=S.finals.shift();
    if(final){const text=await recognize(model,final);if(gen===S.gen)self.postMessage({type:'text',gen,final:true,text});continue;}
-   if(S.speaking&&(S.windows.length-S.sentWindows)*WIN/SR>=STEP){
-    S.sentWindows=S.windows.length;const text=await recognize(model,join(S.windows));
+   // Re-read the utterance every STEP s, or less often on a slow device (1.5× the time the
+   // last reading took), so finished lines are never held up and captions keep up with playback.
+   if(!behind&&S.speaking&&(S.windows.length-S.sentWindows)*WIN/SR>=Math.max(STEP,1.5*S.partialCost)){
+    S.sentWindows=S.windows.length;const started=performance.now(),text=await recognize(model,join(S.windows));S.partialCost=(performance.now()-started)/1000;
     if(gen===S.gen)self.postMessage({type:'text',gen,final:false,text});continue;
    }
    if(S.inputLength<WIN)break;
