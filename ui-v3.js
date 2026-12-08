@@ -359,11 +359,11 @@ async function setupCapture(){
 }
 function liveWorker(){
  if(live.worker)return live.worker;
- const w=new Worker(new URL('./transcribe-worker.js?v=3.12.1',import.meta.url),{type:'module'});
+ const w=new Worker(new URL('./transcribe-worker.js?v=3.13.0',import.meta.url),{type:'module'});
  w.onerror=()=>{localStorage.removeItem(LIVE_LOADING);stopLiveWorker();live.status='自動字幕を準備できませんでした。通信状態を確認して、字幕ボタンを押し直してください。';};
  w.onmessage=({data})=>{
   if(data.type==='load')live.status='自動字幕を準備中'+(data.total?' '+Math.floor(data.loaded/data.total*100)+'%（初回のみ '+size(data.total)+' をダウンロード）':'…');
-  else if(data.type==='ready'){localStorage.removeItem(LIVE_LOADING);live.ready=true;live.status='';w.postMessage({type:'reset',gen:live.generation});}
+  else if(data.type==='ready'){localStorage.removeItem(LIVE_LOADING);live.ready=true;live.status='';w.postMessage({type:'reset',gen:live.generation});sendCaptionWords();}
   else if(data.type==='text'&&data.gen===live.generation){
    if(data.final){if(data.text){live.done=data.text;live.doneUntil=performance.now()+5000;}live.partial='';}
    else live.partial=data.text;
@@ -390,6 +390,11 @@ async function ensureLive(){
 function startLive(){live.on=true;localStorage.setItem('mytube-live-captions','1');setLiveButton();resetLiveBuffer();live.status='';ensureLive();}
 function stopLive(){live.on=false;localStorage.setItem('mytube-live-captions','0');setLiveButton();resetLiveBuffer();live.status='';stopLiveWorker();}
 $('cc').onclick=()=>{live.on?stopLive():startLive();};
+// Words to prefer in captions (アプリ情報), one per line; kept on this device only.
+const captionWords=()=>(localStorage.getItem('mytube-caption-words')||'').split(String.fromCharCode(10)).map(w=>w.trim()).filter(Boolean);
+function sendCaptionWords(){live.worker?.postMessage({type:'words',words:captionWords()});}
+$('caption-words').value=captionWords().join('\n');
+$('caption-words').oninput=()=>{localStorage.setItem('mytube-caption-words',$('caption-words').value);sendCaptionWords();};
 for(const m of [audio,video])for(const e of ['seeking','pause','emptied'])m.addEventListener(e,()=>{if(m===media)resetLiveBuffer();});
 // The model and library are the only space captions use; アプリ情報 shows and deletes them.
 const AI_CACHES=['transformers-cache','mytube-ai-v1'];

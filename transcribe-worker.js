@@ -76,26 +76,62 @@ async function load(){
  const joiner=await ort.InferenceSession.create(new Uint8Array(await fetchCached(MODEL_BASE+FILES.joiner,(n)=>{got.joiner=n;report();})),opts);
  let encoderBytes=await fetchCached(MODEL_BASE+FILES.encoder,(n)=>{got.encoder=n;report();});
  const encoder=await ort.InferenceSession.create(new Uint8Array(encoderBytes),opts);encoderBytes=null;
- return {vad,encoder,decoder,joiner,tokens};
+ const ids=new Map(tokens.map((t,i)=>[t,i]));
+ return {vad,encoder,decoder,joiner,tokens,ids};
 }
 
 // ---- Greedy transducer search
 const PAD=new Float32Array(SR*0.3);// silence around each piece: the model keeps its edge words
 async function decoderOut(m,context){return (await m.decoder.run({y:new ort.Tensor('int64',BigInt64Array.from(context.map(BigInt)),[1,CONTEXT])})).decoder_out;}
-async function recognize(m,speech){
+// hold: leave out what was said in the last `hold` seconds. Until a word is finished (and a
+// little after) the model often guesses it, so the line being spoken waits for it.
+async function recognize(m,speech,hold=0){
  if(speech.length<SR*0.3)return '';
  const samples=new Float32Array(speech.length+2*PAD.length);samples.set(speech,PAD.length);
  const feats=fbank(samples);
  const enc=await m.encoder.run({x:new ort.Tensor('float32',feats.data,[1,feats.frames,NB]),x_lens:new ort.Tensor('int64',BigInt64Array.from([BigInt(feats.frames)]),[1])});
  const out=enc.encoder_out,T=Number(enc.encoder_out_lens.data[0]),D=out.dims[2],data=out.data;
  const context=new Array(CONTEXT).fill(BLANK),hyp=[];let dec=await decoderOut(m,context);
- for(let t=0;t<T;t++){
+ const last=hold?(PAD.length+speech.length-hold*SR)*T/samples.length:Infinity;
+ for(let t=0;t<T&&t<=last;t++){
   const frame=new ort.Tensor('float32',data.subarray(t*D,(t+1)*D),[1,D]);
   const logit=(await m.joiner.run({encoder_out:frame,decoder_out:dec})).logit.data;
   let best=0;for(let k=1;k<logit.length;k++)if(logit[k]>logit[best])best=k;
-  if(best!==BLANK){hyp.push(best);context.shift();context.push(best);dec=await decoderOut(m,context);}
+  if(best!==BLANK){
+   if(!/^<.*>$/.test(m.tokens[best]??'<>'))hyp.push({id:best,top:HOT.length?topScores(logit):null});
+   context.shift();context.push(best);dec=await decoderOut(m,context);
+  }
  }
- return hyp.map(id=>m.tokens[id]).filter(s=>s&&!/^<.*>$/.test(s)).join('');
+ return preferWords(m,hyp).join('');
+}
+
+// ---- Preferred words (entered in アプリ情報). Where the model wrote something close, e.g.
+// カシ for the preferred コシ, and the preferred character was a close second choice at
+// that moment (within MARGIN), the preferred word is used. It never adds or removes
+// characters, and a word the model clearly heard otherwise stays as heard. Hiragana and
+// katakana count as the same sound.
+const MARGIN=5,TOP=8;let HOT=[];
+const kata=c=>{const k=c.codePointAt(0);return k>=0x3041&&k<=0x3096?String.fromCodePoint(k+0x60):c;};
+const hira=c=>{const k=c.codePointAt(0);return k>=0x30a1&&k<=0x30f6?String.fromCodePoint(k-0x60):c;};
+function topScores(logit){
+ const top=[];for(let k=1;k<logit.length;k++){const v=logit[k];if(top.length<TOP||v>top[top.length-1][1]){top.push([k,v]);top.sort((a,b)=>b[1]-a[1]);if(top.length>TOP)top.pop();}}
+ return top;
+}
+function preferWords(m,hyp){
+ const out=hyp.map(h=>m.tokens[h.id]);
+ for(const word of HOT){
+  const w=[...word],W=w.map(kata),L=w.length;
+  for(let s=0;s+L<=out.length;s++){
+   const diff=[];for(let j=0;j<L;j++)if(kata(out[s+j])!==W[j])diff.push(j);
+   if(!diff.length||diff.length>Math.max(1,Math.floor(L/3)))continue;
+   const close=diff.every(j=>{
+    const top=hyp[s+j].top,ids=[w[j],kata(w[j]),hira(w[j])].map(c=>m.ids.get(c));
+    const alt=top.find(([id])=>ids.includes(id));return alt&&top[0][1]-alt[1]<=MARGIN;
+   });
+   if(close)for(let j=0;j<L;j++)out[s+j]=w[j];
+  }
+ }
+ return out;
 }
 
 // ---- Streaming resampler to 16 kHz: windowed-sinc low-pass, then linear interpolation.
@@ -117,7 +153,7 @@ function makeResampler(rate){
 }
 
 // ---- Utterances: Silero VAD on 32 ms windows.
-const LEVEL=.07,WIN=512,ON=0.3,OFF=0.2,END_SILENCE=0.3,PRE_ROLL=0.3,MAX_UTTERANCE=8,STEP=0.4;
+const LEVEL=.07,WIN=512,ON=0.3,OFF=0.2,END_SILENCE=0.3,PRE_ROLL=0.3,MAX_UTTERANCE=8,STEP=0.4,HOLD=1;
 const S={gen:0,resample:null,rate:0,input:[],inputLength:0,h:null,c:null,speaking:false,windows:[],probs:[],silent:0,ring:[],finals:[],sentWindows:0,busy:false,level:0,partialCost:0};
 function resetStream(gen){
  Object.assign(S,{gen,resample:null,rate:0,input:[],inputLength:0,h:new Float32Array(128),c:new Float32Array(128),speaking:false,windows:[],probs:[],silent:0,ring:[],finals:[],sentWindows:0,level:LEVEL});
@@ -165,7 +201,7 @@ async function pump(){
    // Re-read the utterance every STEP s, or less often on a slow device (1.5× the time the
    // last reading took), so finished lines are never held up and captions keep up with playback.
    if(!behind&&S.speaking&&(S.windows.length-S.sentWindows)*WIN/SR>=Math.max(STEP,1.5*S.partialCost)){
-    S.sentWindows=S.windows.length;const started=performance.now(),text=await recognize(model,join(S.windows));S.partialCost=(performance.now()-started)/1000;
+    S.sentWindows=S.windows.length;const started=performance.now(),text=await recognize(model,join(S.windows),HOLD);S.partialCost=(performance.now()-started)/1000;
     if(gen===S.gen)self.postMessage({type:'text',gen,final:false,text});continue;
    }
    if(S.inputLength<WIN)break;
@@ -178,6 +214,7 @@ self.onmessage=async({data})=>{
  try{
   if(data?.type==='init'){loading??=load();model=await loading;self.postMessage({type:'ready'});}
   else if(data?.type==='reset')resetStream(data.gen);
+  else if(data?.type==='words')HOT=(data.words||[]).map(w=>String(w).trim()).filter(w=>w&&w.length<=20).slice(0,200);
   else if(data?.type==='audio'&&model){
    if(data.gen!==S.gen)resetStream(data.gen);
    if(!S.resample||S.rate!==data.rate){S.resample=makeResampler(data.rate);S.rate=data.rate;}
