@@ -82,7 +82,9 @@ async function load(){
 // ---- Greedy transducer search
 const PAD=new Float32Array(SR*0.3);// silence around each piece: the model keeps its edge words
 async function decoderOut(m,context){return (await m.decoder.run({y:new ort.Tensor('int64',BigInt64Array.from(context.map(BigInt)),[1,CONTEXT])})).decoder_out;}
-async function recognize(m,speech){
+// hold: leave out words in the last `hold` seconds; while a word is still being said the
+// model often guesses it wrong (the shown line would flicker), so partial lines wait for it.
+async function recognize(m,speech,hold=0){
  if(speech.length<SR*0.3)return '';
  const samples=new Float32Array(speech.length+2*PAD.length);samples.set(speech,PAD.length);
  const feats=fbank(samples);
@@ -93,7 +95,7 @@ async function recognize(m,speech){
   const frame=new ort.Tensor('float32',data.subarray(t*D,(t+1)*D),[1,D]);
   const logit=(await m.joiner.run({encoder_out:frame,decoder_out:dec})).logit.data;
   let best=0;for(let k=1;k<logit.length;k++)if(logit[k]>logit[best])best=k;
-  if(best!==BLANK){hyp.push(best);context.shift();context.push(best);dec=await decoderOut(m,context);}
+  if(best!==BLANK&&(!hold||t*samples.length/T<=PAD.length+speech.length-hold*SR)){hyp.push(best);context.shift();context.push(best);dec=await decoderOut(m,context);}
  }
  return hyp.map(id=>m.tokens[id]).filter(s=>s&&!/^<.*>$/.test(s)).join('');
 }
@@ -117,7 +119,7 @@ function makeResampler(rate){
 }
 
 // ---- Utterances: Silero VAD on 32 ms windows.
-const WIN=512,ON=0.5,OFF=0.35,END_SILENCE=0.3,PRE_ROLL=0.3,MAX_UTTERANCE=8,STEP=0.4;
+const WIN=512,ON=0.5,OFF=0.35,END_SILENCE=0.3,PRE_ROLL=0.3,MAX_UTTERANCE=8,STEP=0.4,HOLD=0.3;
 const S={gen:0,resample:null,rate:0,input:[],inputLength:0,h:null,c:null,speaking:false,windows:[],probs:[],silent:0,ring:[],finals:[],sentWindows:0,busy:false};
 function resetStream(gen){
  Object.assign(S,{gen,resample:null,rate:0,input:[],inputLength:0,h:new Float32Array(128),c:new Float32Array(128),speaking:false,windows:[],probs:[],silent:0,ring:[],finals:[],sentWindows:0});
@@ -157,7 +159,7 @@ async function pump(){
    const final=S.finals.shift();
    if(final){const text=await recognize(model,final);if(gen===S.gen)self.postMessage({type:'text',gen,final:true,text});continue;}
    if(S.speaking&&(S.windows.length-S.sentWindows)*WIN/SR>=STEP){
-    S.sentWindows=S.windows.length;const text=await recognize(model,join(S.windows));
+    S.sentWindows=S.windows.length;const text=await recognize(model,join(S.windows),HOLD);
     if(gen===S.gen)self.postMessage({type:'text',gen,final:false,text});continue;
    }
    if(S.inputLength<WIN)break;
