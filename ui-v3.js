@@ -2,14 +2,13 @@ import {imageThumbnail,videoThumbnail} from './thumbnails.js';
 import {runImportBatch} from './import-batch.js?v=3.6.0';
 import {enableLibraryDrag,validateDrop} from './library-drag.js?v=3.6.0';
 import {formatImportError,importProgress} from './import-status.js?v=3.6.0';
-import {parseSubtitles} from './subtitles.js';
 import * as db from './db.js?v=3.6.0';
 import {ROOTS,ancestors,descendants,canMove,validName,planMoves} from './model.js?v=3.6.0';
 const $=id=>document.getElementById(id),audio=$('audio'),video=$('video'),ctx=$('canvas').getContext('2d');
 const icons={volume:'<path d="M11 5 6 9H3v6h3l5 4Z M15 8a6 6 0 0 1 0 8M18 5a10 10 0 0 1 0 14"/>',mark:'<path d="M6 21V4m0 0c4-3 8 3 13 0v10c-5 3-9-3-13 0"/>',cc:'<rect x="2" y="5" width="20" height="14" rx="3"/><path d="M10 10a3 3 0 1 0 0 4M18 10a3 3 0 1 0 0 4"/>',play:'<path d="m8 5 11 7-11 7Z" fill="currentColor" stroke="none"/>',pause:'<path d="M8 5v14M16 5v14" stroke-width="4"/>',full:'<path d="M8 3H3v5m13-5h5v5M3 16v5h5m13-5v5h-5"/>',exit:'<path d="M3 8h5V3m8 0v5h5M8 21v-5H3m13 5v-5h5"/>'};
 const icon=(id,n)=>$(id).innerHTML='<svg viewBox="0 0 24 24" aria-hidden="true">'+icons[n]+'</svg>';
-icon('volbtn','volume');icon('mark','mark');icon('cc','cc');icon('play','play');icon('full','full');$('cc').classList.add('on');
-let page='home',stack=[],item=null,media=audio,ac,analyser,gain,data,bins,raf=0,cc=true,dragging=false,gesture=null,lastTap=null,feedbackTimer;
+icon('volbtn','volume');icon('mark','mark');icon('cc','cc');icon('play','play');icon('full','full');
+let page='home',stack=[],item=null,media=audio,ac,analyser,gain,audioSource,data,bins,raf=0,cc=false,dragging=false,gesture=null,lastTap=null,feedbackTimer;
 let selecting=false;const selectedIds=new Set();
 let items=[],busy=false,offlineReady=false,libraryDrag=null,importController=null;
 const heights=new Float32Array(9);
@@ -88,7 +87,7 @@ function moveSelected(ids){
   body.append(commit);
  }show();
 }
-function graph(){if(ac)return;const AC=window.AudioContext||window.webkitAudioContext;if(!AC)return;ac=new AC();analyser=ac.createAnalyser();analyser.fftSize=2048;analyser.smoothingTimeConstant=.55;gain=ac.createGain();ac.createMediaElementSource(audio).connect(analyser);analyser.connect(gain);gain.connect(ac.destination);data=new Float32Array(analyser.fftSize);bins=new Uint8Array(analyser.frequencyBinCount);applyVolume();}
+function graph(){if(ac)return;const AC=window.AudioContext||window.webkitAudioContext;if(!AC)return;ac=new AC();analyser=ac.createAnalyser();analyser.fftSize=2048;analyser.smoothingTimeConstant=.55;gain=ac.createGain();audioSource=ac.createMediaElementSource(audio);audioSource.connect(analyser);analyser.connect(gain);gain.connect(ac.destination);data=new Float32Array(analyser.fftSize);bins=new Uint8Array(analyser.frequencyBinCount);applyVolume();}
 // iOS ignores HTMLMediaElement.volume, so audio volume goes through a GainNode once Web Audio is active.
 function applyVolume(){const v=Number($('volume').value);if(media===audio&&gain){audio.volume=1;gain.gain.value=v;}else media.volume=v;}
 function getMarks(){return item?.marks||[];}
@@ -100,21 +99,20 @@ function save(list){
 function seek(t){if(Number.isFinite(media.duration)){media.currentTime=Math.max(0,Math.min(media.duration,t));sync();}}
 function drawMarks(){$('marks').replaceChildren();$('ticks').replaceChildren();for(const m of [...getMarks()].sort((a,b)=>a.t-b.t)){const b=document.createElement('button');b.textContent=fmt(m.t);b.setAttribute('aria-label',fmt(m.t)+'へ移動');b.title='タップで移動・長押しで削除';let hold,held=false;const remove=()=>{held=true;if(confirm(fmt(m.t)+'のマークを削除しますか？'))save(getMarks().filter(x=>x.id!==m.id));};b.onclick=()=>{if(!held)seek(m.t);held=false;};b.onpointerdown=()=>{held=false;hold=setTimeout(remove,650);};for(const e of ['pointerup','pointerleave','pointercancel'])b.addEventListener(e,()=>clearTimeout(hold));b.oncontextmenu=e=>{e.preventDefault();clearTimeout(hold);if(!held)remove();};$('marks').append(b);if(Number.isFinite(media.duration)&&media.duration>0){const tick=document.createElement('span');tick.className='tick';tick.style.left=Math.min(100,m.t/media.duration*100)+'%';$('ticks').append(tick);}}}
 function playState(){icon('play',media.paused?'play':'pause');$('play').setAttribute('aria-label',media.paused?'再生':'一時停止');}
-function sync(){const t=media.currentTime||0,d=media.duration;if(!dragging)$('seek').value=t;$('seek').max=Number.isFinite(d)?d:60;$('elapsed').textContent=fmt(t);$('duration').textContent=Number.isFinite(d)?fmt(d):'--:--';let caption='';caption=(item?.subtitles||[]).filter(c=>t>=c.start&&t<c.end).map(c=>c.text).join('\n');$('caption').hidden=!cc||!caption||!!gesture?.active;$('caption').firstElementChild.textContent=caption;}
+function sync(){const t=media.currentTime||0,d=media.duration;if(!dragging)$('seek').value=t;$('seek').max=Number.isFinite(d)?d:60;$('elapsed').textContent=fmt(t);$('duration').textContent=Number.isFinite(d)?fmt(d):'--:--';const caption=liveCaption();$('caption').hidden=!caption||!!gesture?.active;$('caption').firstElementChild.textContent=caption;}
 function syncAudioArtwork(){
  const art=$('audio-artwork'),src=item?.type==='audio'?item.thumb:null;
  $('artbtn').hidden=item?.type!=='audio';
  art.hidden=!src;
  if(src){if(art.getAttribute('src')!==src)art.src=src;}else art.removeAttribute('src');
 }
-function openPlayer(x){item=x;notice('');$('title').textContent=x.name;$('count').textContent=x.type==='audio'?'音声':'ビデオ';media=x.type==='video'?video:audio;video.hidden=media!==video;$('visual').hidden=media===video;syncAudioArtwork();$('volbox').hidden=true;$('volbtn').setAttribute('aria-expanded','false');media.src=localMediaURL(x);applyVolume();media.load();heights.fill(0);dragging=false;$('seek').value=0;drawMarks();playState();fullState();draw();}
+function openPlayer(x){item=x;resetLiveBuffer();notice('');$('title').textContent=x.name;$('count').textContent=x.type==='audio'?'音声':'ビデオ';media=x.type==='video'?video:audio;video.hidden=media!==video;$('visual').hidden=media===video;syncAudioArtwork();$('volbox').hidden=true;$('volbtn').setAttribute('aria-expanded','false');media.src=localMediaURL(x);applyVolume();media.load();heights.fill(0);dragging=false;$('seek').value=0;drawMarks();playState();fullState();draw();}
 function draw(){if(!item)return;if(media===audio){ctx.clearRect(0,0,450,192);let rms=0;const bands=new Float32Array(9);if(analyser&&!media.paused){analyser.getFloatTimeDomainData(data);analyser.getByteFrequencyData(bins);for(const v of data)rms+=v*v;rms=Math.min(1,Math.sqrt(rms/data.length)*12);const step=ac.sampleRate/analyser.fftSize;for(let i=0;i<9;i++){const low=Math.max(1,Math.floor(100*Math.pow(1.55,i)/step)),high=Math.min(bins.length-1,Math.ceil(100*Math.pow(1.55,i+1)/step));for(let j=low;j<=high;j++)bands[i]=Math.max(bands[i],bins[j]/255);}}ctx.fillStyle='#fff';for(let i=0;i<9;i++){const target=rms*(.2+.8*bands[i]);heights[i]+=(target-heights[i])*.3;const h=24+heights[i]*145;ctx.beginPath();ctx.roundRect(22+i*47,(192-h)/2,30,h,15);ctx.fill();}}sync();raf=requestAnimationFrame(draw);}
 for(const m of [audio,video]){m.addEventListener('loadedmetadata',()=>{if(m===media){drawMarks();sync();}});for(const e of ['play','pause','ended'])m.addEventListener(e,()=>{if(m===media)playState();});m.addEventListener('error',()=>{if(m===media)notice(navigator.serviceWorker?.controller?'保存データを再生できませんでした。対応形式・保存内容を確認してください。元ファイルは削除しないでください。':'再生の準備中です。オンラインで一度再読み込みしてください。');});}
-async function togglePlayback(){if(!media.paused){media.pause();return;}try{if(media===audio){graph();if(ac)await ac.resume();}await media.play();}catch{notice('再生を開始できませんでした。もう一度押してください。');}}
+async function togglePlayback(){if(!media.paused){media.pause();return;}try{if(media===audio)graph();if(ac)ac.resume();const playing=media.play();ensureLive();await playing;}catch{notice('再生を開始できませんでした。もう一度押してください。');}}
 $('play').onclick=()=>{clearTimeout(tapTimer);lastTap=null;togglePlayback();};
 $('seek').oninput=()=>{dragging=true;seek(Number($('seek').value));};$('seek').onchange=()=>dragging=false;$('seek').onpointercancel=()=>dragging=false;
 $('volbtn').onclick=()=>{$('volbox').hidden=!$('volbox').hidden;$('volbtn').setAttribute('aria-expanded',String(!$('volbox').hidden));};$('volume').oninput=applyVolume;
-$('cc').onclick=()=>{if(!item?.subtitles?.length){subtitleMenu(item);return;}cc=!cc;$('cc').classList.toggle('on',cc);$('cc').setAttribute('aria-pressed',String(cc));$('cc').setAttribute('aria-label',cc?'字幕を非表示':'字幕を表示');if(cc&&!item?.subtitles?.length)notice('このファイルには字幕データがありません。自動文字起こしは未対応です。');};
 $('mark').onclick=()=>{if(!Number.isFinite(media.duration)||getMarks().some(m=>Math.abs(m.t-media.currentTime)<.25))return;save([...getMarks(),{id:Date.now()+'-'+Math.random().toString(36).slice(2),t:media.currentTime}]);};
 function fullState(){const on=!!document.fullscreenElement||$('screen').classList.contains('expanded');icon('full',on?'exit':'full');$('full').setAttribute('aria-label',on?'全画面を終了':'全画面表示');}
 $('full').onclick=async()=>{const s=$('screen');try{if(document.fullscreenElement)await document.exitFullscreen();else if(s.classList.contains('expanded')){s.classList.remove('expanded');document.body.style.overflow='';}else{try{if(!s.requestFullscreen)throw Error();await s.requestFullscreen();}catch{s.classList.add('expanded');document.body.style.overflow='hidden';}}}catch{notice('全画面を切り替えられませんでした。');}fullState();};
@@ -217,7 +215,7 @@ function button(label,fn){const b=document.createElement('button');b.textContent
 function actions(title){$('action-title').textContent=title;$('action-body').replaceChildren();if(!$('actions').open)$('actions').showModal();return $('action-body');}
 function uniqueName(name,parent,except){if(items.some(x=>x.parent===parent&&x.name===name&&x.id!==except))throw Error('同じ名前の項目があります。');return name;}
 function rename(x){const body=actions(x?'名前を変更':'新しいフォルダ'),input=document.createElement('input');input.value=x?.name||'';input.maxLength=240;input.setAttribute('aria-label','名前');body.append(input);body.append(button('保存',async()=>{const parent=x?x.parent:page,name=uniqueName(validName(input.value),parent,x?.id);const latest=x?(await db.all()).find(y=>y.id===x.id):null;if(x&&!latest)throw Error('項目が見つかりません。');await db.put(latest?{...latest,name}:{id:crypto.randomUUID(),name,parent,root:items.find(y=>y.id===page).root,type:'folder',created:Date.now()});$('actions').close();await refresh();}));input.focus();}
-function menu(x){if(busy||ROOTS.includes(x.id))return;const body=actions(x.name);body.append(button('名前を変更',()=>rename(x)),button('別のフォルダへ移動',()=>move(x)));if(x.type!=='folder'&&!x.pending){body.append(button('サムネイルを変更',()=>{thumbnailTarget=x.id;$('thumbnail-file').value='';$('thumbnail-file').click();}));if(x.type==='video')body.append(button('動画からサムネイルを作り直す',()=>regenerateThumb(x)));body.append(button('字幕を設定',()=>subtitleMenu(x)));}if(x.type!=='folder'&&!x.pending)body.append(button('ファイルに書き出す',()=>{const a=document.createElement('a');a.href=localMediaURL(x,true);a.download=x.name;document.body.append(a);a.click();a.remove();}));const del=button('削除',()=>confirmDeletion([x.id],x.name));del.className='danger';body.append(del);}
+function menu(x){if(busy||ROOTS.includes(x.id))return;const body=actions(x.name);body.append(button('名前を変更',()=>rename(x)),button('別のフォルダへ移動',()=>move(x)));if(x.type!=='folder'&&!x.pending){body.append(button('サムネイルを変更',()=>{thumbnailTarget=x.id;$('thumbnail-file').value='';$('thumbnail-file').click();}));if(x.type==='video')body.append(button('動画からサムネイルを作り直す',()=>regenerateThumb(x)));}if(x.type!=='folder'&&!x.pending)body.append(button('ファイルに書き出す',()=>{const a=document.createElement('a');a.href=localMediaURL(x,true);a.download=x.name;document.body.append(a);a.click();a.remove();}));const del=button('削除',()=>confirmDeletion([x.id],x.name));del.className='danger';body.append(del);}
 function confirmDeletion(roots,label){
  const chosen=new Set();for(const id of roots)for(const child of descendants(items,id))if(!ROOTS.includes(child))chosen.add(child);
  const selected=items.filter(x=>chosen.has(x.id)),bytes=selected.reduce((n,x)=>n+(x.size||0),0);
@@ -230,7 +228,6 @@ function confirmDeletion(roots,label){
    // Keep the open player running when the file it plays is not being deleted.
    const keepPlayer=typeof page==='object'&&!chosen.has(page.id);
    if(!keepPlayer)for(const m of [audio,video]){m.pause();m.removeAttribute('src');m.load();}
-   if(autoJob&&chosen.has(autoJob.id))stopAutoSubtitle('ファイルを削除したため中止しました。');
    await db.remove([...chosen]);
    if(await db.remainingRecords([...chosen]))throw Error('保存データが残っています。もう一度削除してください。');
    for(const id of chosen){thumbQueue.delete(id);attemptedThumbs.delete(id);}
@@ -301,103 +298,77 @@ $('import-cancel').onclick=()=>{importController?.abort();$('import-cancel').tex
 $('file').onchange=e=>{const list=Array.from(e.target.files);importFiles(list).catch(error);};
 $('import-retry').onclick=()=>importFiles(retryFiles,retryParent).catch(error);
 $('protect').onclick=async()=>{try{const granted=await navigator.storage?.persist?.();$('storage-info').textContent=granted?'保存保護が許可されました。Webサイトデータの手動削除は防げません。':'この環境では保存保護が許可されませんでした。元ファイルは別にも保管してください。';}catch(e){error(e);}};
-window.addEventListener('beforeunload',e=>{if(busy||autoJob){e.preventDefault();e.returnValue='';}});
-let subtitleTarget=null;
-function subtitleMenu(x){
- if(!x)return;const body=actions('字幕 — '+x.name);const p=document.createElement('p');p.textContent=x.subtitles?.length?x.subtitles.length+'件の字幕を保存済みです。':'字幕データがありません。自動で作るか、SRT／VTTを追加するか、時刻と文章を入力してください。';body.append(p);
- body.append(button('自動で字幕を作る（試作）',()=>autoSubtitle(x)),button('SRT／VTTファイルを選ぶ',()=>{subtitleTarget=x;$('subtitle-file').click();}),button('字幕を手入力する',()=>editSubtitle(x)));
- if(x.subtitles?.length){body.append(button('字幕を表示 / 非表示',()=>{cc=!cc;$('cc').classList.toggle('on',cc);$('cc').setAttribute('aria-pressed',String(cc));$('actions').close();}),button('字幕を削除',async()=>{if(confirm('このファイルの字幕を削除しますか？')){await saveSubtitles(x,[]);$('actions').close();}}));}
-}
-async function saveSubtitles(x,cues){
- await markQueue;const latest=(await db.all()).find(y=>y.id===x.id);if(!latest)throw Error('ファイルが見つかりません。');
- await db.put({...latest,subtitles:cues});x.subtitles=cues;if(item?.id===x.id)item.subtitles=cues;items=await db.all();cc=true;$('cc').classList.add('on');$('cc').setAttribute('aria-pressed','true');sync();
-}
-function editSubtitle(x){
- const body=actions('字幕を追加');const inputs=[];
- for(const [label,value,type] of [['開始（秒）',String(Math.floor(item?.id===x.id?media.currentTime:0)),'number'],['終了（秒）',String(Math.floor(item?.id===x.id?media.currentTime:0)+5),'number'],['字幕の文章','','text']]){const l=document.createElement('label');l.textContent=label;const input=document.createElement(type==='text'?'textarea':'input');if(type!=='text'){input.type=type;input.min='0';input.step='.1';}input.value=value;input.setAttribute('aria-label',label);l.append(input);body.append(l);inputs.push(input);}
- body.append(button('保存',async()=>{const start=Number(inputs[0].value),end=Number(inputs[1].value),text=inputs[2].value.trim();if(!Number.isFinite(start)||!Number.isFinite(end)||start<0||end<=start||!text)throw Error('開始・終了時刻と字幕の文章を確認してください。');await saveSubtitles(x,[...(x.subtitles||[]),{start,end,text}].sort((a,b)=>a.start-b.start));$('actions').close();}));
-}
-// --- Auto subtitles (prototype) ---
-// The file is decoded to 16 kHz mono here; Whisper runs in transcribe-worker.js on this device.
-// It runs in the background: cues are saved after every 30-second window so they show while the
-// rest is still being made, and the window at the playback position (also after seeking) goes next.
-const AUTO_SUBTITLE_MAX_BYTES=300*1024*1024,AUTO_SUBTITLE_MAX_SECONDS=90*60,AUTO_SUBTITLE_LEAD=3;
-let autoJob=null;
-const autoStatus=document.createElement('div'),autoStatusText=document.createElement('span'),autoStop=document.createElement('button');
-autoStatus.id='auto-subtitle-status';autoStatus.setAttribute('role','status');autoStatus.hidden=true;autoStop.textContent='中止';autoStatus.append(autoStatusText,autoStop);document.body.append(autoStatus);
-autoStop.onclick=()=>stopAutoSubtitle('中止しました。できた所までの字幕は保存済みです。');
-let autoHideTimer;
-function autoMessage(text,hideAfter=0){clearTimeout(autoHideTimer);autoStatus.hidden=false;autoStatusText.textContent=text;autoStop.hidden=!autoJob;if(hideAfter)autoHideTimer=setTimeout(()=>{if(!autoJob)autoStatus.hidden=true;},hideAfter);}
-function autoSubtitle(x){
- const body=actions('自動で字幕を作る（試作）'),p=document.createElement('p');body.append(p);
- if(autoJob){p.textContent=autoJob.id===x.id?'このファイルの字幕を作成中です。画面下に進み具合が出ています。':'別のファイルの字幕を作成中です。終わるか、画面下の「中止」を押してから始めてください。';return;}
- if(x.size>AUTO_SUBTITLE_MAX_BYTES){p.textContent='試作版は'+size(AUTO_SUBTITLE_MAX_BYTES)+'までのファイルに対応しています（このファイルは'+size(x.size)+'）。';return;}
- p.textContent='このiPadの中で音声を文字にします。動画・音声は外部へ送りません。作成は裏で進み、できた所から字幕が出ます。再生中なら、見ている位置から先に作ります。初回だけAIのデータをダウンロードします（アプリ情報から削除できます）。';
- if(x.subtitles?.length){const w=document.createElement('p');w.textContent='いまの字幕（'+x.subtitles.length+'件）は、自動字幕で置き換えます。';body.append(w);}
- const sizes=document.createElement('p');sizes.textContent='初回のダウンロード：速さ優先 約160MB、精度優先 約410MB（GPUが使えない端末では約80MB・約250MB）。';body.append(sizes);
- body.append(button('速さ優先で作る',()=>startAutoSubtitle(x,'fast')),button('精度優先で作る',()=>startAutoSubtitle(x,'accurate')));
-}
-function resampleTo16k(buffer){
- const channels=buffer.numberOfChannels,length=buffer.length,mono=new Float32Array(length);
- for(let c=0;c<channels;c++){const d=buffer.getChannelData(c);for(let i=0;i<length;i++)mono[i]+=d[i]/channels;}
- if(buffer.sampleRate===16000)return mono;
- const ratio=buffer.sampleRate/16000,out=new Float32Array(Math.floor(length/ratio));
- for(let i=0;i<out.length;i++){const from=Math.floor(i*ratio),to=Math.min(length,Math.floor((i+1)*ratio));let sum=0;for(let j=from;j<to;j++)sum+=mono[j];out[i]=to>from?sum/(to-from):0;}
+window.addEventListener('beforeunload',e=>{if(busy){e.preventDefault();e.returnValue='';}});
+// --- Live captions ---
+// One tap on the 字幕 button: the audio that is playing is tapped from Web Audio, cut into
+// 3–8 second pieces at pauses, and transcribed on this device (transcribe-worker.js).
+// The text shows a few seconds after it was spoken. Nothing is saved.
+const LIVE_MIN=3,LIVE_MAX=8,LIVE_BACKLOG=15;
+const live={on:localStorage.getItem('mytube-live-captions')==='1',worker:null,ready:false,pending:false,generation:0,chunks:[],length:0,rate:48000,text:'',textUntil:0,status:'',capture:null,videoSource:null,lastSeconds:0};
+function setLiveButton(){cc=live.on;$('cc').classList.toggle('on',live.on);$('cc').setAttribute('aria-pressed',String(live.on));$('cc').setAttribute('aria-label',live.on?'自動字幕をオフにする':'自動字幕をオンにする');$('cc').title=live.on?'自動字幕：オン':'自動字幕：オフ';}
+setLiveButton();
+function resetLiveBuffer(){live.generation++;live.chunks=[];live.length=0;live.text='';live.textUntil=0;}
+function liveCaption(){if(!live.on)return '';if(live.status)return live.status;return performance.now()<live.textUntil?live.text:'';}
+function toRate16k(samples,rate){
+ if(rate===16000)return samples;
+ const ratio=rate/16000,out=new Float32Array(Math.floor(samples.length/ratio));
+ for(let i=0;i<out.length;i++){const from=Math.floor(i*ratio),to=Math.min(samples.length,Math.floor((i+1)*ratio));let sum=0;for(let j=from;j<to;j++)sum+=samples[j];out[i]=to>from?sum/(to-from):0;}
  return out;
 }
-async function speechSamples(x){
- const blob=await db.blob(x.id);if(!blob)throw Error('保存データがありません。');
- const bytes=await blob.arrayBuffer();
- const AC=window.OfflineAudioContext||window.webkitOfflineAudioContext;if(!AC)throw Error('このブラウザでは音声を取り出せません。');
- let decoded;
- try{decoded=await new AC(1,1,16000).decodeAudioData(bytes.slice(0));}
- catch{try{decoded=await new AC(1,1,44100).decodeAudioData(bytes);}catch{throw Error('このファイルから音声を取り出せませんでした。');}}
- if(decoded.duration>AUTO_SUBTITLE_MAX_SECONDS)throw Error('試作版は'+(AUTO_SUBTITLE_MAX_SECONDS/60)+'分までの長さに対応しています。');
- return resampleTo16k(decoded);
+function rms(samples){let sum=0;for(let i=0;i<samples.length;i+=4)sum+=samples[i]*samples[i];return Math.sqrt(sum/Math.max(1,Math.ceil(samples.length/4)));}
+function endsQuiet(){let need=Math.floor(live.rate*.3),sum=0,n=0;for(let i=live.chunks.length-1;i>=0&&need>0;i--){const c=live.chunks[i];for(let k=c.length-1;k>=0&&need>0;k--,need--){sum+=c[k]*c[k];n++;}}return n>0&&Math.sqrt(sum/n)<0.01;}
+async function setupCapture(){
+ graph();if(!ac)throw Error('このブラウザでは自動字幕を使えません。');
+ if(!live.videoSource){live.videoSource=ac.createMediaElementSource(video);live.videoSource.connect(ac.destination);}
+ if(live.capture)return;
+ if(!ac.audioWorklet)throw Error('このブラウザでは自動字幕を使えません。');
+ const code="class C extends AudioWorkletProcessor{process(inputs){const ch=inputs[0];if(ch&&ch.length&&ch[0].length){const n=ch[0].length,m=new Float32Array(n);for(const c of ch)for(let k=0;k<n;k++)m[k]+=c[k]/ch.length;this.port.postMessage(m,[m.buffer]);}return true;}}registerProcessor('mytube-capture',C);";
+ const url=URL.createObjectURL(new Blob([code],{type:'text/javascript'}));
+ try{await ac.audioWorklet.addModule(url);}finally{URL.revokeObjectURL(url);}
+ const node=new AudioWorkletNode(ac,'mytube-capture'),silent=ac.createGain();silent.gain.value=0;node.connect(silent);silent.connect(ac.destination);
+ audioSource.connect(node);live.videoSource.connect(node);node.port.onmessage=e=>onLiveFrame(e.data);
+ live.rate=ac.sampleRate;live.capture=node;
 }
-async function startAutoSubtitle(x,mode){
- if(autoJob)throw Error('別の字幕を作成中です。終わるか中止してから始めてください。');
- $('actions').close();
- const job={id:x.id,x,worker:null,windows:new Map(),wakeLock:null,device:'',processedMs:0,saving:Promise.resolve(),stopped:false};
- autoJob=job;cc=true;$('cc').classList.add('on');$('cc').setAttribute('aria-pressed','true');
- autoMessage('自動字幕：音声を取り出しています…');
- try{job.wakeLock=await navigator.wakeLock?.request?.('screen');}catch{/* Keeping the screen on is optional. */}
- try{
-  const samples=await speechSamples(x);
-  if(job.stopped)return;
-  job.worker=new Worker(new URL('./transcribe-worker.js?v=3.8.0',import.meta.url),{type:'module'});
-  job.worker.onerror=e=>failAutoSubtitle(job,Error('文字起こしの準備に失敗しました。通信状態を確認してください。'+(e.message||'')));
-  job.worker.onmessage=({data})=>onAutoMessage(job,data);
-  autoMessage('自動字幕：AIを準備中…');
-  const from=item?.id===x.id?media.currentTime+AUTO_SUBTITLE_LEAD:0;
-  job.worker.postMessage({type:'run',mode,from,audio:samples},[samples.buffer]);
- }catch(e){failAutoSubtitle(job,e);}
+function liveWorker(){
+ if(live.worker)return live.worker;
+ const w=new Worker(new URL('./transcribe-worker.js?v=3.9.0',import.meta.url),{type:'module'});
+ w.onerror=()=>{stopLiveWorker();live.status='自動字幕を準備できませんでした。通信状態を確認して、字幕ボタンを押し直してください。';};
+ w.onmessage=({data})=>{
+  if(data.type==='load')live.status='自動字幕を準備中'+(data.total?' '+Math.floor(data.loaded/data.total*100)+'%（初回のみ '+size(data.total)+' をダウンロード）':'…');
+  else if(data.type==='ready'){live.ready=true;live.status='';trySendLive();}
+  else if(data.type==='text'){live.pending=false;if(data.id===live.generation&&data.text){live.text=data.text;live.textUntil=performance.now()+Math.max(4000,live.lastSeconds*1000+2500);}trySendLive();}
+  else if(data.type==='error'){live.pending=false;if(!live.ready){stopLiveWorker();live.status='自動字幕を準備できませんでした：'+data.message;}}
+ };
+ live.worker=w;return w;
 }
-function onAutoMessage(job,data){
- if(autoJob!==job)return;
- const where=()=>job.device==='gpu'?'GPU':'CPU';
- if(data.type==='load')autoMessage('自動字幕：AIを準備中'+(data.total?' '+Math.floor(data.loaded/data.total*100)+'%（'+size(data.loaded)+' / '+size(data.total)+'）':'…'));
- else if(data.type==='ready'){job.device=data.device;autoMessage('自動字幕：作成中 0%（'+where()+'）');}
- else if(data.type==='window'){
-  job.windows.set(data.index,data.cues);job.processedMs+=data.ms;
-  const cues=[...job.windows.values()].flat().sort((a,b)=>a.start-b.start);
-  job.saving=job.saving.then(()=>storeAutoCues(job.x,cues)).catch(e=>failAutoSubtitle(job,e));
-  const speed=data.done*30/Math.max(.001,job.processedMs/1000);
-  autoMessage('自動字幕：作成中 '+Math.floor(data.done/data.total*100)+'%（'+where()+'・再生の約'+speed.toFixed(1)+'倍の速さ）');
- }
- else if(data.type==='done')job.saving.then(()=>{if(autoJob!==job)return;const n=[...job.windows.values()].flat().length;endAutoSubtitle(job);autoMessage(n?'自動字幕：完成しました（'+n+'件）。間違いがあることがあります。':'自動字幕：話し声を見つけられませんでした。',8000);});
- else if(data.type==='error')failAutoSubtitle(job,Error('文字起こしに失敗しました。'+data.message));
+function stopLiveWorker(){live.worker?.terminate();live.worker=null;live.ready=false;live.pending=false;}
+function onLiveFrame(frame){
+ if(!live.on||!live.worker||!item||media.paused||media.seeking||gesture?.active)return;
+ live.chunks.push(frame);live.length+=frame.length;
+ // If transcription cannot keep up, drop the oldest audio so captions stay close to playback.
+ while(live.length/live.rate>LIVE_BACKLOG)live.length-=live.chunks.shift().length;
+ trySendLive();
 }
-function endAutoSubtitle(job){if(autoJob===job)autoJob=null;job.stopped=true;job.worker?.terminate();job.wakeLock?.release?.().catch(()=>{});autoStop.hidden=true;}
-function failAutoSubtitle(job,e){if(autoJob!==job)return;endAutoSubtitle(job);autoMessage('自動字幕：'+formatImportError(e),12000);}
-function stopAutoSubtitle(message){const job=autoJob;if(!job)return;endAutoSubtitle(job);autoMessage('自動字幕：'+message,6000);}
-function prioritizeAutoSubtitle(){if(autoJob?.worker&&item?.id===autoJob.id)autoJob.worker.postMessage({type:'prioritize',time:media.currentTime+AUTO_SUBTITLE_LEAD});}
-for(const m of [audio,video])for(const e of ['seeked','play'])m.addEventListener(e,()=>{if(m===media)prioritizeAutoSubtitle();});
-async function storeAutoCues(x,cues){
- await markQueue;const latest=(await db.all()).find(y=>y.id===x.id);if(!latest)throw Error('ファイルが削除されたため中止しました。');
- await db.put({...latest,subtitles:cues});x.subtitles=cues;if(item?.id===x.id)item.subtitles=cues;items=await db.all();
+function trySendLive(){
+ if(!live.on||!live.ready||live.pending||!live.worker)return;
+ const seconds=live.length/live.rate;if(seconds<LIVE_MIN||(seconds<LIVE_MAX&&!endsQuiet()))return;
+ const raw=new Float32Array(live.length);let offset=0;for(const c of live.chunks){raw.set(c,offset);offset+=c.length;}
+ live.chunks=[];live.length=0;
+ const pcm=toRate16k(raw,live.rate);if(rms(pcm)<0.004)return;
+ live.pending=true;live.lastSeconds=seconds;
+ live.worker.postMessage({type:'chunk',id:live.generation,audio:pcm},[pcm.buffer]);
 }
-// The model and library are the only space auto subtitles use; アプリ情報 shows and deletes them.
+// Called from a tap (button or play), so Web Audio may start here.
+async function ensureLive(){
+ if(!live.on)return;
+ try{await setupCapture();await ac.resume();}catch(e){live.status=e.message||'自動字幕を開始できませんでした。';return;}
+ if(!live.worker){live.status='自動字幕を準備中…';liveWorker().postMessage({type:'init'});}
+}
+function startLive(){live.on=true;localStorage.setItem('mytube-live-captions','1');setLiveButton();resetLiveBuffer();live.status='';ensureLive();}
+function stopLive(){live.on=false;localStorage.setItem('mytube-live-captions','0');setLiveButton();resetLiveBuffer();live.status='';stopLiveWorker();}
+$('cc').onclick=()=>{live.on?stopLive():startLive();};
+for(const m of [audio,video])for(const e of ['seeking','pause','emptied'])m.addEventListener(e,()=>{if(m===media)resetLiveBuffer();});
+// The model and library are the only space captions use; アプリ情報 shows and deletes them.
 const AI_CACHES=['transformers-cache','mytube-ai-v1'];
 async function aiDataSize(){
  let bytes=0;if(!window.caches)return 0;
@@ -406,16 +377,15 @@ async function aiDataSize(){
 }
 async function showAiData(){
  $('ai-delete').disabled=true;$('ai-info').textContent='自動字幕のAIデータ：確認中…';
- try{const bytes=await aiDataSize();$('ai-info').textContent='自動字幕のAIデータ：'+(bytes?size(bytes):'なし')+(bytes?'（字幕は数KBで、別に保存されています）':'');$('ai-delete').disabled=!bytes||!!autoJob;}
- catch{$('ai-info').textContent='自動字幕のAIデータの容量を確認できません。';$('ai-delete').disabled=!!autoJob;}
+ try{const bytes=await aiDataSize();$('ai-info').textContent='自動字幕のAIデータ：'+(bytes?size(bytes):'なし')+'（字幕そのものは保存しません）';$('ai-delete').disabled=!bytes;}
+ catch{$('ai-info').textContent='自動字幕のAIデータの容量を確認できません。';$('ai-delete').disabled=false;}
 }
 $('ai-delete').onclick=async()=>{
- if(autoJob)return;
- if(!confirm('自動字幕のAIデータを削除しますか？作った字幕は残ります。次に自動字幕を作るときに、もう一度ダウンロードします。'))return;
+ if(!confirm('自動字幕のAIデータを削除しますか？次に字幕ボタンを押したときに、もう一度ダウンロードします。'))return;
+ if(live.on)stopLive();
  for(const name of AI_CACHES)await caches.delete(name);
  await showAiData();
 };
-$('subtitle-file').onchange=async e=>{const file=e.target.files[0],target=subtitleTarget;e.target.value='';if(!file||!target)return;try{if(file.size>5*1024*1024)throw Error('字幕ファイルは5MB以下で指定してください。');const cues=parseSubtitles(await file.text());await saveSubtitles(target,cues);$('actions').close();notice(cues.length+'件の字幕を保存しました。');}catch(e){error(e);}};
 let thumbnailTarget=null,thumbWorker=false;
 $('artbtn').onclick=()=>{if(item?.type!=='audio')return;thumbnailTarget=item.id;$('thumbnail-file').value='';$('thumbnail-file').click();};
 const thumbQueue=new Set(),attemptedThumbs=new Set();
