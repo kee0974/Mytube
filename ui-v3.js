@@ -106,7 +106,7 @@ function syncAudioArtwork(){
  art.hidden=!src;
  if(src){if(art.getAttribute('src')!==src)art.src=src;}else art.removeAttribute('src');
 }
-function openPlayer(x){item=x;resetLiveBuffer();notice('');$('title').textContent=x.name;$('count').textContent=x.type==='audio'?'音声':'ビデオ';media=x.type==='video'?video:audio;video.hidden=media!==video;$('visual').hidden=media===video;syncAudioArtwork();$('volbox').hidden=true;$('volbtn').setAttribute('aria-expanded','false');media.src=localMediaURL(x);applyVolume();media.load();heights.fill(0);dragging=false;$('seek').value=0;drawMarks();playState();fullState();draw();}
+function openPlayer(x){item=x;resetLiveBuffer();notice(liveCrashed&&!live.on?'前回、自動字幕の準備中にページが読み込み直されたため、自動字幕をオフにしました。':'');$('title').textContent=x.name;$('count').textContent=x.type==='audio'?'音声':'ビデオ';media=x.type==='video'?video:audio;video.hidden=media!==video;$('visual').hidden=media===video;syncAudioArtwork();$('volbox').hidden=true;$('volbtn').setAttribute('aria-expanded','false');media.src=localMediaURL(x);applyVolume();media.load();heights.fill(0);dragging=false;$('seek').value=0;drawMarks();playState();fullState();draw();}
 function draw(){if(!item)return;if(media===audio){ctx.clearRect(0,0,450,192);let rms=0;const bands=new Float32Array(9);if(analyser&&!media.paused){analyser.getFloatTimeDomainData(data);analyser.getByteFrequencyData(bins);for(const v of data)rms+=v*v;rms=Math.min(1,Math.sqrt(rms/data.length)*12);const step=ac.sampleRate/analyser.fftSize;for(let i=0;i<9;i++){const low=Math.max(1,Math.floor(100*Math.pow(1.55,i)/step)),high=Math.min(bins.length-1,Math.ceil(100*Math.pow(1.55,i+1)/step));for(let j=low;j<=high;j++)bands[i]=Math.max(bands[i],bins[j]/255);}}ctx.fillStyle='#fff';for(let i=0;i<9;i++){const target=rms*(.2+.8*bands[i]);heights[i]+=(target-heights[i])*.3;const h=24+heights[i]*145;ctx.beginPath();ctx.roundRect(22+i*47,(192-h)/2,30,h,15);ctx.fill();}}sync();raf=requestAnimationFrame(draw);}
 for(const m of [audio,video]){m.addEventListener('loadedmetadata',()=>{if(m===media){drawMarks();sync();}});for(const e of ['play','pause','ended'])m.addEventListener(e,()=>{if(m===media)playState();});m.addEventListener('error',()=>{if(m===media)notice(navigator.serviceWorker?.controller?'保存データを再生できませんでした。対応形式・保存内容を確認してください。元ファイルは削除しないでください。':'再生の準備中です。オンラインで一度再読み込みしてください。');});}
 async function togglePlayback(){if(!media.paused){media.pause();return;}try{if(media===audio)graph();if(ac)ac.resume();const playing=media.play();ensureLive();await playing;}catch{notice('再生を開始できませんでした。もう一度押してください。');}}
@@ -303,7 +303,12 @@ window.addEventListener('beforeunload',e=>{if(busy){e.preventDefault();e.returnV
 // One tap on the 字幕 button: the audio that is playing is tapped from Web Audio, cut into
 // 3–8 second pieces at pauses, and transcribed on this device (transcribe-worker.js).
 // The text shows a few seconds after it was spoken. Nothing is saved.
-const LIVE_MIN=3,LIVE_MAX=8,LIVE_BACKLOG=15;
+const LIVE_MIN=3,LIVE_MAX=8,LIVE_BACKLOG=15,LIVE_LOADING='mytube-live-loading';
+const IS_IOS=/iPad|iPhone|iPod/.test(navigator.userAgent)||(navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1);
+// If the page was reloaded while the model was loading (Safari ran out of memory), do not
+// start loading again on the next play: turn captions off and say why.
+const liveCrashed=localStorage.getItem(LIVE_LOADING)==='1';
+if(liveCrashed){localStorage.removeItem(LIVE_LOADING);localStorage.setItem('mytube-live-captions','0');}
 const live={on:localStorage.getItem('mytube-live-captions')==='1',worker:null,ready:false,pending:false,generation:0,chunks:[],length:0,rate:48000,text:'',textUntil:0,status:'',capture:null,videoSource:null,lastSeconds:0};
 function setLiveButton(){cc=live.on;$('cc').classList.toggle('on',live.on);$('cc').setAttribute('aria-pressed',String(live.on));$('cc').setAttribute('aria-label',live.on?'自動字幕をオフにする':'自動字幕をオンにする');$('cc').title=live.on?'自動字幕：オン':'自動字幕：オフ';}
 setLiveButton();
@@ -331,13 +336,13 @@ async function setupCapture(){
 }
 function liveWorker(){
  if(live.worker)return live.worker;
- const w=new Worker(new URL('./transcribe-worker.js?v=3.9.0',import.meta.url),{type:'module'});
- w.onerror=()=>{stopLiveWorker();live.status='自動字幕を準備できませんでした。通信状態を確認して、字幕ボタンを押し直してください。';};
+ const w=new Worker(new URL('./transcribe-worker.js?v=3.9.1',import.meta.url),{type:'module'});
+ w.onerror=()=>{localStorage.removeItem(LIVE_LOADING);stopLiveWorker();live.status='自動字幕を準備できませんでした。通信状態を確認して、字幕ボタンを押し直してください。';};
  w.onmessage=({data})=>{
   if(data.type==='load')live.status='自動字幕を準備中'+(data.total?' '+Math.floor(data.loaded/data.total*100)+'%（初回のみ '+size(data.total)+' をダウンロード）':'…');
-  else if(data.type==='ready'){live.ready=true;live.status='';trySendLive();}
+  else if(data.type==='ready'){localStorage.removeItem(LIVE_LOADING);live.ready=true;live.status='';trySendLive();}
   else if(data.type==='text'){live.pending=false;if(data.id===live.generation&&data.text){live.text=data.text;live.textUntil=performance.now()+Math.max(4000,live.lastSeconds*1000+2500);}trySendLive();}
-  else if(data.type==='error'){live.pending=false;if(!live.ready){stopLiveWorker();live.status='自動字幕を準備できませんでした：'+data.message;}}
+  else if(data.type==='error'){live.pending=false;if(!live.ready){localStorage.removeItem(LIVE_LOADING);stopLiveWorker();live.status='自動字幕を準備できませんでした：'+data.message;}}
  };
  live.worker=w;return w;
 }
@@ -356,13 +361,13 @@ function trySendLive(){
  live.chunks=[];live.length=0;
  const pcm=toRate16k(raw,live.rate);if(rms(pcm)<0.004)return;
  live.pending=true;live.lastSeconds=seconds;
- live.worker.postMessage({type:'chunk',id:live.generation,audio:pcm},[pcm.buffer]);
+ live.worker.postMessage({type:'chunk',id:live.generation,cpuOnly:IS_IOS,audio:pcm},[pcm.buffer]);
 }
 // Called from a tap (button or play), so Web Audio may start here.
 async function ensureLive(){
  if(!live.on)return;
  try{await setupCapture();await ac.resume();}catch(e){live.status=e.message||'自動字幕を開始できませんでした。';return;}
- if(!live.worker){live.status='自動字幕を準備中…';liveWorker().postMessage({type:'init'});}
+ if(!live.worker){live.status='自動字幕を準備中…';localStorage.setItem(LIVE_LOADING,'1');liveWorker().postMessage({type:'init',cpuOnly:IS_IOS});}
 }
 function startLive(){live.on=true;localStorage.setItem('mytube-live-captions','1');setLiveButton();resetLiveBuffer();live.status='';ensureLive();}
 function stopLive(){live.on=false;localStorage.setItem('mytube-live-captions','0');setLiveButton();resetLiveBuffer();live.status='';stopLiveWorker();}

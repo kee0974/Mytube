@@ -4,7 +4,8 @@
 // model and the library are downloaded once (アプリ情報 can delete them).
 import {pipeline,env} from 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2/dist/transformers.min.js';
 env.allowLocalModels=false;
-const MODEL='onnx-community/whisper-small';
+// whisper-small crashed the iPad Safari tab (out of memory); base is about 80 MB on the CPU path.
+const MODEL='onnx-community/whisper-base';
 let asrPromise=null;
 
 async function gpuDtype(){
@@ -14,7 +15,7 @@ async function gpuDtype(){
   return {encoder_model:adapter.features.has('shader-f16')?'fp16':'fp32',decoder_model_merged:'q4'};
  }catch{return null;}
 }
-async function load(){
+async function load(cpuOnly){
  const files=new Map();
  const progress_callback=p=>{
   if(p.status!=='progress'||!p.file)return;
@@ -22,7 +23,8 @@ async function load(){
   let loaded=0,total=0;for(const f of files.values()){loaded+=f.loaded;total+=f.total;}
   self.postMessage({type:'load',loaded,total});
  };
- const dtype=await gpuDtype();
+ // iPad/iPhone: CPU only. WebGPU keeps a second copy of the model and runs out of memory.
+ const dtype=cpuOnly?null:await gpuDtype();
  if(dtype){
   try{return {asr:await pipeline('automatic-speech-recognition',MODEL,{device:'webgpu',dtype,progress_callback}),device:'gpu'};}
   catch(e){console.warn('WebGPU unavailable, using CPU',e);files.clear();}
@@ -35,10 +37,10 @@ const HALLUCINATIONS=/^(ご視聴ありがとうございました|ご清聴あ�
 self.onmessage=async({data})=>{
  try{
   if(data?.type==='init'){
-   asrPromise??=load();
+   asrPromise??=load(!!data.cpuOnly);
    const {device}=await asrPromise;self.postMessage({type:'ready',device});
   }else if(data?.type==='chunk'){
-   asrPromise??=load();
+   asrPromise??=load(!!data.cpuOnly);
    const {asr}=await asrPromise,started=performance.now();
    const out=await asr(data.audio,{language:'japanese',task:'transcribe'});
    let text=(out.text||'').trim();if(HALLUCINATIONS.test(text))text='';
