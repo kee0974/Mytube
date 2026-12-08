@@ -333,7 +333,7 @@ async function setupCapture(){
 }
 function liveWorker(){
  if(live.worker)return live.worker;
- const w=new Worker(new URL('./transcribe-worker.js?v=3.11.1',import.meta.url),{type:'module'});
+ const w=new Worker(new URL('./transcribe-worker.js?v=3.11.2',import.meta.url),{type:'module'});
  w.onerror=()=>{localStorage.removeItem(LIVE_LOADING);stopLiveWorker();live.status='自動字幕を準備できませんでした。通信状態を確認して、字幕ボタンを押し直してください。';};
  w.onmessage=({data})=>{
   if(data.type==='load')live.status='自動字幕を準備中'+(data.total?' '+Math.floor(data.loaded/data.total*100)+'%（初回のみ '+size(data.total)+' をダウンロード）':'…');
