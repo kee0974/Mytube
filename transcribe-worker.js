@@ -96,23 +96,46 @@ async function recognize(m,speech,hold=0){
  for(let t=0;t<T&&t<=last;t++){
   const frame=new ort.Tensor('float32',data.subarray(t*D,(t+1)*D),[1,D]);
   const logit=(await m.joiner.run({encoder_out:frame,decoder_out:dec})).logit.data;
+  if(HOT.length&&hyp.length)pushNext(m,hyp,logit);
   let best=0;for(let k=1;k<logit.length;k++)if(logit[k]>logit[best])best=k;
   if(best!==BLANK){
    if(!/^<.*>$/.test(m.tokens[best]??'<>'))hyp.push({id:best,top:HOT.length?topScores(logit):null});
    context.shift();context.push(best);dec=await decoderOut(m,context);
   }
  }
- return preferWords(m,hyp).join('');
+ // Onomatopoeia (a repeated pair of kana, こしこし, ゴシゴシ, こシこシ) is written in hiragana.
+ return preferWords(m,hyp).join('').replace(/([ぁ-ゖァ-ヶ]{2})\1+/g,s=>[...s].map(hira).join(''));
 }
 
-// ---- Preferred words (entered in アプリ情報). Where the model wrote something close, e.g.
-// カシ for the preferred コシ, and the preferred character was a close second choice at
-// that moment (within MARGIN), the preferred word is used. It never adds or removes
-// characters, and a word the model clearly heard otherwise stays as heard. Hiragana and
-// katakana count as the same sound.
-const MARGIN=5,TOP=8;let HOT=[];
+// ---- Preferred words (entered in アプリ情報), e.g. こしこし.
+// 1. While one is being said (what was just written matches its start, or its repeats:
+//    こしこしこし…), its next character gets PUSH added to its score. In onomatopoeia
+//    "write nothing" is often a close second, so otherwise only one character may appear.
+// 2. Where the model wrote something close (up to half the characters different, e.g.
+//    ゴシゴシ or カシカシ for こしこし) and each preferred character was within MARGIN of
+//    the top choice at that moment, the preferred word is written, in the form entered.
+// It never adds or removes characters after the fact, and a word the model clearly heard
+// otherwise stays as heard (an onomatopoeia list changed nothing in ordinary speech in tests).
+// Hiragana/katakana and ゛゜ do not matter when comparing sounds.
+const MARGIN=8,PUSH=4,TOP=8;let HOT=[],HOT_CYCLES=[];
 const kata=c=>{const k=c.codePointAt(0);return k>=0x3041&&k<=0x3096?String.fromCodePoint(k+0x60):c;};
 const hira=c=>{const k=c.codePointAt(0);return k>=0x30a1&&k<=0x30f6?String.fromCodePoint(k-0x60):c;};
+const sound=c=>kata(c).normalize('NFD')[0];
+function setWords(words){
+ HOT=words.map(w=>String(w).trim()).filter(w=>w&&w.length<=20).slice(0,200);
+ HOT_CYCLES=HOT.map(w=>{const chars=[...w,...w,...w];return {chars,sounds:chars.map(sound)};});
+}
+function pushNext(m,hyp,logit){
+ const recent=hyp.slice(-12).map(h=>sound(m.tokens[h.id]));
+ for(const {chars,sounds} of HOT_CYCLES){
+  for(let k=Math.min(recent.length,sounds.length-1);k>0;k--){
+   let match=true;for(let i=0;i<k;i++)if(recent[recent.length-k+i]!==sounds[i]){match=false;break;}
+   if(!match)continue;
+   const c=chars[k];for(const id of new Set([c,kata(c),hira(c)].map(x=>m.ids.get(x))))if(id!==undefined)logit[id]+=PUSH;
+   break;
+  }
+ }
+}
 function topScores(logit){
  const top=[];for(let k=1;k<logit.length;k++){const v=logit[k];if(top.length<TOP||v>top[top.length-1][1]){top.push([k,v]);top.sort((a,b)=>b[1]-a[1]);if(top.length>TOP)top.pop();}}
  return top;
@@ -123,7 +146,7 @@ function preferWords(m,hyp){
   const w=[...word],W=w.map(kata),L=w.length;
   for(let s=0;s+L<=out.length;s++){
    const diff=[];for(let j=0;j<L;j++)if(kata(out[s+j])!==W[j])diff.push(j);
-   if(!diff.length||diff.length>Math.max(1,Math.floor(L/3)))continue;
+   if(diff.length>Math.max(1,Math.floor(L/2)))continue;
    const close=diff.every(j=>{
     const top=hyp[s+j].top,ids=[w[j],kata(w[j]),hira(w[j])].map(c=>m.ids.get(c));
     const alt=top.find(([id])=>ids.includes(id));return alt&&top[0][1]-alt[1]<=MARGIN;
@@ -214,7 +237,7 @@ self.onmessage=async({data})=>{
  try{
   if(data?.type==='init'){loading??=load();model=await loading;self.postMessage({type:'ready'});}
   else if(data?.type==='reset')resetStream(data.gen);
-  else if(data?.type==='words')HOT=(data.words||[]).map(w=>String(w).trim()).filter(w=>w&&w.length<=20).slice(0,200);
+  else if(data?.type==='words')setWords(data.words||[]);
   else if(data?.type==='audio'&&model){
    if(data.gen!==S.gen)resetStream(data.gen);
    if(!S.resample||S.rate!==data.rate){S.resample=makeResampler(data.rate);S.rate=data.rate;}
