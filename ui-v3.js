@@ -125,7 +125,7 @@ function save(list){
 function seek(t){if(Number.isFinite(media.duration)){media.currentTime=Math.max(0,Math.min(media.duration,t));sync();}}
 function drawMarks(){$('marks').replaceChildren();$('ticks').replaceChildren();for(const m of [...getMarks()].sort((a,b)=>a.t-b.t)){const b=document.createElement('button');b.textContent=fmt(m.t);b.setAttribute('aria-label',fmt(m.t)+'へ移動');b.title='タップで移動・長押しで削除';let hold,held=false;const remove=()=>{held=true;if(confirm(fmt(m.t)+'のマークを削除しますか？'))save(getMarks().filter(x=>x.id!==m.id));};b.onclick=()=>{if(!held)seek(m.t);held=false;};b.onpointerdown=()=>{held=false;hold=setTimeout(remove,650);};for(const e of ['pointerup','pointerleave','pointercancel'])b.addEventListener(e,()=>clearTimeout(hold));b.oncontextmenu=e=>{e.preventDefault();clearTimeout(hold);if(!held)remove();};$('marks').append(b);if(Number.isFinite(media.duration)&&media.duration>0){const tick=document.createElement('span');tick.className='tick';tick.style.left=Math.min(100,m.t/media.duration*100)+'%';$('ticks').append(tick);}}}
 function playState(){icon('play',media.paused?'play':'pause');$('play').setAttribute('aria-label',media.paused?'再生':'一時停止');}
-function sync(){const t=media.currentTime||0,d=media.duration;if(!dragging)$('seek').value=t;$('seek').max=Number.isFinite(d)?d:60;$('elapsed').textContent=fmt(t);$('duration').textContent=Number.isFinite(d)?fmt(d):'--:--';const caption=liveCaption();$('caption').hidden=!caption||!!gesture?.active;$('caption').firstElementChild.textContent=caption;}
+function sync(){const t=media.currentTime||0,d=media.duration;if(!dragging)$('seek').value=t;$('seek').max=Number.isFinite(d)?d:60;$('elapsed').textContent=fmt(t);$('duration').textContent=Number.isFinite(d)?fmt(d):'--:--';const caption=item?.subtitles?.length?fileCaption():liveCaption();$('caption').hidden=!caption||!!gesture?.active;$('caption').firstElementChild.textContent=caption;}
 function syncAudioArtwork(){
  const art=$('audio-artwork'),src=item?.type==='audio'?item.thumb:null;
  $('artbtn').hidden=item?.type!=='audio';
@@ -242,7 +242,8 @@ function button(label,fn){const b=document.createElement('button');b.textContent
 function actions(title){$('action-title').textContent=title;$('action-body').replaceChildren();if(!$('actions').open)$('actions').showModal();return $('action-body');}
 function uniqueName(name,parent,except){if(items.some(x=>x.parent===parent&&x.name===name&&x.id!==except))throw Error('同じ名前の項目があります。');return name;}
 function rename(x){const body=actions(x?'名前を変更':'新しいフォルダ'),input=document.createElement('input');input.value=x?.name||'';input.maxLength=240;input.setAttribute('aria-label','名前');body.append(input);body.append(button('保存',async()=>{const parent=x?x.parent:page,name=uniqueName(validName(input.value),parent,x?.id);const latest=x?(await db.all()).find(y=>y.id===x.id):null;if(x&&!latest)throw Error('項目が見つかりません。');await db.put(latest?{...latest,name}:{id:crypto.randomUUID(),name,parent,root:items.find(y=>y.id===page).root,type:'folder',created:Date.now()});$('actions').close();await refresh();}));input.focus();}
-function menu(x){if(busy||ROOTS.includes(x.id))return;const body=actions(x.name);body.append(button('名前を変更',()=>rename(x)),button('別のフォルダへ移動',()=>move(x)));if(x.type!=='folder'&&!x.pending){body.append(button('サムネイルを変更',()=>{thumbnailTarget=x.id;$('thumbnail-file').value='';$('thumbnail-file').click();}));if(x.type==='video')body.append(button('動画からサムネイルを作り直す',()=>regenerateThumb(x)));}if(x.type!=='folder'&&!x.pending)body.append(button('ファイルに書き出す',()=>{const a=document.createElement('a');a.href=localMediaURL(x,true);a.download=x.name;document.body.append(a);a.click();a.remove();}));const del=button('削除',()=>confirmDeletion([x.id],x.name));del.className='danger';body.append(del);}
+function menu(x){if(busy||ROOTS.includes(x.id))return;const body=actions(x.name);body.append(button('名前を変更',()=>rename(x)),button('別のフォルダへ移動',()=>move(x)));if(x.type!=='folder'&&!x.pending){body.append(button('サムネイルを変更',()=>{thumbnailTarget=x.id;$('thumbnail-file').value='';$('thumbnail-file').click();}));if(x.type==='video')body.append(button('動画からサムネイルを作り直す',()=>regenerateThumb(x)));}if(x.type!=='folder'&&!x.pending){body.append(button(x.subtitles?.length?'字幕ファイルを読み込み直す':'字幕ファイル（.srt）を読み込む',()=>{subtitleTarget=x.id;$('subtitle-file').value='';$('subtitle-file').click();}));if(x.subtitles?.length)body.append(button('字幕ファイルを外す',async()=>{const latest=(await db.all()).find(y=>y.id===x.id);if(latest){const {subtitles,...rest}=latest;await db.put(rest);if(item?.id===x.id)item={...item,subtitles:undefined};}$('actions').close();items=await db.all();render();}));}
+ if(x.type!=='folder'&&!x.pending)body.append(button('ファイルに書き出す',()=>{const a=document.createElement('a');a.href=localMediaURL(x,true);a.download=x.name;document.body.append(a);a.click();a.remove();}));const del=button('削除',()=>confirmDeletion([x.id],x.name));del.className='danger';body.append(del);}
 function confirmDeletion(roots,label){
  const chosen=new Set();for(const id of roots)for(const child of descendants(items,id))if(!ROOTS.includes(child))chosen.add(child);
  const selected=items.filter(x=>chosen.has(x.id)),bytes=selected.reduce((n,x)=>n+(x.size||0),0);
@@ -320,9 +321,48 @@ async function importFiles(selection,parent=page){
 async function info(){items=await db.all();const videos=items.filter(x=>x.type==='video'),audios=items.filter(x=>x.type==='audio');$('library-storage').textContent='このMyTube内：動画 '+videos.length+'件 / '+size(videos.reduce((n,x)=>n+(x.size||0),0))+'、音声 '+audios.length+'件 / '+size(audios.reduce((n,x)=>n+(x.size||0),0));$('delete-videos').disabled=busy||!videos.length;try{const u=await navigator.storage?.estimate?.(),protectedStorage=await navigator.storage?.persisted?.();$('storage-info').textContent=(u?size(u.usage)+' 使用 / 容量の目安 '+size(u.quota):'容量情報なし')+'。保存保護: '+(protectedStorage?'許可済み':'未許可');}catch{$('storage-info').textContent='容量情報を取得できません。';}showAiData();$('offline-info').textContent=offlineReady?'オフライン用画面を準備済み':'オフラインの準備中、または未完了';$('about').showModal();}
 $('delete-videos').onclick=()=>{$('about').close();confirmDeletion(items.filter(x=>x.type==='video').map(x=>x.id),'このMyTube内の動画すべて（音声は残します）');};
 $('back').onclick=back;$('info').onclick=info;$('close').onclick=()=>$('about').close();$('action-close').onclick=()=>$('actions').close();$('new-folder').onclick=()=>rename();
-$('add').onclick=()=>{$('file').value='';const root=items.find(x=>x.id===page)?.root;$('file').accept=root==='video'?'.mp4,video/mp4':root==='audio'?'.mp3,audio/mpeg':'.mp4,.mp3,video/mp4,audio/mpeg';$('file').click();};
+$('add').onclick=()=>{$('file').value='';const root=items.find(x=>x.id===page)?.root;$('file').accept=(root==='video'?'.mp4,video/mp4':root==='audio'?'.mp3,audio/mpeg':'.mp4,.mp3,video/mp4,audio/mpeg')+',.srt,.vtt';$('file').click();};
 $('import-cancel').onclick=()=>{importController?.abort();$('import-cancel').textContent='中止処理中…';};
-$('file').onchange=e=>{const list=Array.from(e.target.files);importFiles(list).catch(error);};
+$('file').onchange=async e=>{
+ const list=Array.from(e.target.files),parent=page;
+ const subs=list.filter(f=>isSubtitleFile(f.name)),mediaFiles=list.filter(f=>!isSubtitleFile(f.name));
+ try{await importFiles(mediaFiles,parent);if(subs.length)await attachSubtitles(subs,{parent});}catch(e){error(e);}
+};
+// --- Subtitle files (.srt/.vtt), e.g. made on a PC with tools/字幕を作る.bat. A file is matched to
+// the video or audio with the same name (mix.srt → mix.mp4), stored with it (a few KB) and shown
+// instead of live captions while the 字幕 button is on.
+const isSubtitleFile=name=>/\.(srt|vtt)$/i.test(name);
+const baseName=name=>name.normalize('NFC').replace(/\.[^.]+$/,'').replace(/ \(\d+\)$/,'');
+function parseCues(text){
+ const time=s=>{const m=s.trim().match(/^(?:(\d+):)?(\d+):(\d+)[,.](\d+)/);return m?Number(m[1]||0)*3600+Number(m[2])*60+Number(m[3])+Number('0.'+m[4]):NaN;};
+ const cues=[];
+ for(const block of text.replace(/^﻿/,'').replace(/\r/g,'').split(/\n\s*\n/)){
+  const lines=block.split('\n'),i=lines.findIndex(l=>l.includes('-->'));if(i<0)continue;
+  const [a,b]=lines[i].split('-->'),s=time(a),e=time(b),t=lines.slice(i+1).join('\n').replace(/<[^>]+>/g,'').trim();
+  if(t&&s<e)cues.push({s,e,t});
+ }
+ return cues.sort((p,q)=>p.s-q.s);
+}
+async function attachSubtitles(files,{parent,target}={}){
+ const messages=[];
+ for(const file of files){
+  const cues=parseCues(await file.text());
+  if(!cues.length){messages.push(file.name+'：字幕を読み取れませんでした。');continue;}
+  const all=await db.all(),media=all.filter(x=>x.type==='video'||x.type==='audio');
+  const match=target?media.find(x=>x.id===target):media.find(x=>x.parent===parent&&baseName(x.name)===baseName(file.name))||media.find(x=>baseName(x.name)===baseName(file.name));
+  if(!match){messages.push(file.name+'：同じ名前の動画・音声が見つかりません。先に動画を保存するか、動画の「⋯」から読み込んでください。');continue;}
+  await db.put({...match,subtitles:cues});if(item?.id===match.id)item={...item,subtitles:cues};
+  messages.push(match.name+' に字幕をつけました（'+cues.length+'行）。');
+ }
+ items=await db.all();render();notice(messages.join(' '));
+}
+function fileCaption(){
+ if(!cc)return '';const c=item.subtitles,t=media.currentTime||0;let lo=0,hi=c.length-1,f=-1;
+ while(lo<=hi){const mid=(lo+hi)>>1;if(c[mid].s<=t){f=mid;lo=mid+1;}else hi=mid-1;}
+ return f>=0&&t<c[f].e?c[f].t:'';
+}
+let subtitleTarget=null;
+$('subtitle-file').onchange=e=>{const f=e.target.files[0];if(f&&subtitleTarget)attachSubtitles([f],{target:subtitleTarget}).catch(error);};
 $('import-retry').onclick=()=>importFiles(retryFiles,retryParent).catch(error);
 $('protect').onclick=async()=>{try{const granted=await navigator.storage?.persist?.();$('storage-info').textContent=granted?'保存保護が許可されました。Webサイトデータの手動削除は防げません。':'この環境では保存保護が許可されませんでした。元ファイルは別にも保管してください。';}catch(e){error(e);}};
 window.addEventListener('beforeunload',e=>{if(busy){e.preventDefault();e.returnValue='';}});
@@ -374,7 +414,7 @@ function liveWorker(){
 }
 function stopLiveWorker(){live.worker?.terminate();live.worker=null;live.ready=false;}
 function onLiveFrame(frame){
- if(!live.on||!live.ready||!item||media.paused||media.seeking||gesture?.active)return;
+ if(!live.on||!live.ready||!item||item.subtitles?.length||media.paused||media.seeking||gesture?.active)return;
  live.batch.push(frame);live.batchLength+=frame.length;
  if(live.batchLength<live.rate*LIVE_BATCH)return;
  const pcm=new Float32Array(live.batchLength);let offset=0;for(const c of live.batch){pcm.set(c,offset);offset+=c.length;}
@@ -383,7 +423,7 @@ function onLiveFrame(frame){
 }
 // Called from a tap (button or play), so Web Audio may start here.
 async function ensureLive(){
- if(!live.on)return;
+ if(!live.on||item?.subtitles?.length)return;// a subtitle file is shown instead
  try{await setupCapture();await ac.resume();}catch(e){live.status=e.message||'自動字幕を開始できませんでした。';return;}
  if(!live.worker){live.status='自動字幕を準備中…';localStorage.setItem(LIVE_LOADING,'1');liveWorker().postMessage({type:'init'});}
 }
