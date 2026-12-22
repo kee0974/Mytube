@@ -85,8 +85,12 @@ const PAD=new Float32Array(SR*0.3);// silence around each piece: the model keeps
 async function decoderOut(m,context){return (await m.decoder.run({y:new ort.Tensor('int64',BigInt64Array.from(context.map(BigInt)),[1,CONTEXT])})).decoder_out;}
 // hold: leave out what was said in the last `hold` seconds. Until a word is finished (and a
 // little after) the model often guesses it, so the line being spoken waits for it.
-async function recognize(m,speech,hold=0){
- if(speech.length<SR*0.3)return '';
+async function recognize(m,speech,hold=0){return repeatsInHiragana((await recognizeTimed(m,speech,hold)).map(x=>x.text).join(''));}
+// Onomatopoeia (a repeated pair of kana, こしこし, ゴシゴシ, こシこシ) is written in hiragana.
+const repeatsInHiragana=t=>t.replace(/([ぁ-ゖァ-ヶ]{2})\1+/g,s=>[...s].map(hira).join(''));
+// The characters, with the time (s, from the start of `speech`) each was heard.
+async function recognizeTimed(m,speech,hold=0){
+ if(speech.length<SR*0.3)return [];
  const samples=new Float32Array(speech.length+2*PAD.length);samples.set(speech,PAD.length);
  const feats=fbank(samples);
  const enc=await m.encoder.run({x:new ort.Tensor('float32',feats.data,[1,feats.frames,NB]),x_lens:new ort.Tensor('int64',BigInt64Array.from([BigInt(feats.frames)]),[1])});
@@ -99,12 +103,11 @@ async function recognize(m,speech,hold=0){
   if(HOT.length&&hyp.length)pushNext(m,hyp,logit);
   let best=0;for(let k=1;k<logit.length;k++)if(logit[k]>logit[best])best=k;
   if(best!==BLANK){
-   if(!/^<.*>$/.test(m.tokens[best]??'<>'))hyp.push({id:best,top:HOT.length?topScores(logit):null});
+   if(!/^<.*>$/.test(m.tokens[best]??'<>'))hyp.push({id:best,t,top:HOT.length?topScores(logit):null});
    context.shift();context.push(best);dec=await decoderOut(m,context);
   }
  }
- // Onomatopoeia (a repeated pair of kana, こしこし, ゴシゴシ, こシこシ) is written in hiragana.
- return preferWords(m,hyp).join('').replace(/([ぁ-ゖァ-ヶ]{2})\1+/g,s=>[...s].map(hira).join(''));
+ return preferWords(m,hyp).map((text,i)=>({text,time:(hyp[i].t*samples.length/T-PAD.length)/SR}));
 }
 
 // ---- Preferred words (entered in アプリ情報), e.g. こしこし.
@@ -179,7 +182,7 @@ function makeResampler(rate){
 const LEVEL=.07,WIN=512,ON=0.3,OFF=0.2,END_SILENCE=0.3,PRE_ROLL=0.3,MAX_UTTERANCE=8,STEP=0.4,HOLD=1;
 const S={gen:0,resample:null,rate:0,input:[],inputLength:0,h:null,c:null,speaking:false,windows:[],probs:[],silent:0,ring:[],finals:[],sentWindows:0,busy:false,level:0,partialCost:0};
 function resetStream(gen){
- Object.assign(S,{gen,resample:null,rate:0,input:[],inputLength:0,h:new Float32Array(128),c:new Float32Array(128),speaking:false,windows:[],probs:[],silent:0,ring:[],finals:[],sentWindows:0,level:LEVEL});
+ Object.assign(S,{gen,resample:null,rate:0,input:[],inputLength:0,h:new Float32Array(128),c:new Float32Array(128),speaking:false,windows:[],probs:[],silent:0,ring:[],finals:[],sentWindows:0,level:LEVEL,file:false,base:0,count:0,lead:0});
 }
 resetStream(0);
 const join=ws=>{let n=0;for(const w of ws)n+=w.length;const a=new Float32Array(n);n=0;for(const w of ws){a.set(w,n);n+=w.length;}return a;};
@@ -187,7 +190,11 @@ async function vadStep(m,w){
  const r=await m.vad.run({x:new ort.Tensor('float32',w,[1,WIN]),h:new ort.Tensor('float32',S.h,[2,1,64]),c:new ort.Tensor('float32',S.c,[2,1,64])});
  return r;
 }
-function finish(ws){S.finals.push(join(ws));while(S.finals.length>2)S.finals.shift();}// drop old ones if behind
+// end: how many windows of the stream there were up to the end of ws.
+function finish(ws,end){
+ S.finals.push({speech:join(ws),start:S.base+(end-ws.length)*WIN/SR,end:S.base+end*WIN/SR,lead:S.lead});
+ if(!S.file)while(S.finals.length>2)S.finals.shift();// live: drop old ones if behind
+}
 async function runVad(m){
  const gen=S.gen;
  while(S.inputLength>=WIN){
@@ -198,18 +205,18 @@ async function runVad(m){
   S.level=rms>S.level?.7*S.level+.3*rms:Math.max(S.level*.99,LEVEL/100);
   const boost=Math.min(100,Math.max(1,LEVEL/S.level));if(boost>1)for(let i=0;i<WIN;i++)w[i]*=boost;
   const r=await vadStep(m,w);if(gen!==S.gen)return;
-  S.h=r.new_h.data;S.c=r.new_c.data;const p=r.prob.data[0];
+  S.h=r.new_h.data;S.c=r.new_c.data;const p=r.prob.data[0];S.count++;
   if(!S.speaking){
    S.ring.push(w);if(S.ring.length>Math.ceil(PRE_ROLL*SR/WIN)+1)S.ring.shift();
-   if(p>ON){S.speaking=true;S.windows=S.ring;S.probs=S.ring.map(()=>1);S.ring=[];S.silent=0;S.sentWindows=0;}
+   if(p>ON){S.speaking=true;S.windows=S.ring;S.probs=S.ring.map(()=>1);S.lead=(S.ring.length-1)*WIN/SR;S.ring=[];S.silent=0;S.sentWindows=0;}
    continue;
   }
   S.windows.push(w);S.probs.push(p);S.silent=p<OFF?S.silent+1:0;
-  if(S.silent*WIN/SR>=END_SILENCE){finish(S.windows);S.speaking=false;S.windows=[];S.probs=[];}
+  if(S.silent*WIN/SR>=END_SILENCE){finish(S.windows,S.count);S.speaking=false;S.windows=[];S.probs=[];}
   else if(S.windows.length*WIN/SR>=MAX_UTTERANCE){
    // Too long without a pause: cut at the quietest point of the last 3 s.
    const from=S.windows.length-Math.round(3*SR/WIN);let k=from;for(let i=from;i<S.probs.length-3;i++)if(S.probs[i]<S.probs[k])k=i;
-   finish(S.windows.slice(0,k+1));S.windows=S.windows.slice(k+1);S.probs=S.probs.slice(k+1);S.sentWindows=0;
+   finish(S.windows.slice(0,k+1),S.count-S.windows.length+k+1);S.lead=0;S.windows=S.windows.slice(k+1);S.probs=S.probs.slice(k+1);S.sentWindows=0;
   }
  }
 }
@@ -220,7 +227,7 @@ async function pump(){
    // Audio that piled up while busy means the device is behind: then only finish lines.
    const gen=S.gen,behind=S.inputLength>SR*0.5;await runVad(model);if(gen!==S.gen)continue;
    const final=S.finals.shift();
-   if(final){const text=await recognize(model,final);if(gen===S.gen)self.postMessage({type:'text',gen,final:true,text});continue;}
+   if(final){const text=await recognize(model,final.speech);if(gen===S.gen)self.postMessage({type:'text',gen,final:true,text});continue;}
    // Re-read the utterance every STEP s, or less often on a slow device (1.5× the time the
    // last reading took), so finished lines are never held up and captions keep up with playback.
    if(!behind&&S.speaking&&(S.windows.length-S.sentWindows)*WIN/SR>=Math.max(STEP,1.5*S.partialCost)){
@@ -232,12 +239,41 @@ async function pump(){
  }finally{S.busy=false;}
 }
 
+// ---- Subtitles for a whole file, made ahead of playback. The page sends the sound in pieces
+// ({type:'file',pcm,rate,start,first,last}) and waits for {type:'cues',cues,until} after each:
+// the finished lines, and the time before which nothing more will come (work can resume there).
+const MAX_LINE=32,LEAD=.2;
+async function transcribePiece({pcm,rate,start,first,last}){
+ if(first){resetStream(0);S.file=true;S.base=start;}
+ S.resample??=makeResampler(rate);
+ const x=S.resample(pcm),cues=[];
+ for(let i=0;i<x.length;i+=SR){const part=x.subarray(i,i+SR);S.input.push(part);S.inputLength+=part.length;await runVad(model);}
+ if(last){S.input.push(new Float32Array(SR));S.inputLength+=SR;await runVad(model);if(S.speaking)finish(S.windows,S.count);S.speaking=false;S.windows=[];}
+ for(const f of S.finals.splice(0))cues.push(...makeCues(await recognizeTimed(model,f.speech),f));
+ return {cues,until:S.base+(S.count-(S.speaking?S.windows.length:S.ring.length))*WIN/SR};
+}
+function makeCues(chars,{start,end,lead}){
+ // Split long pieces at the longest pause in the second half of each MAX_LINE characters.
+ const lines=[];let cur=[];
+ for(const c of chars){
+  cur.push(c);if(cur.length<=MAX_LINE)continue;
+  let k=cur.length>>1;for(let i=k;i<cur.length;i++)if(cur[i].time-cur[i-1].time>cur[k].time-cur[k-1].time)k=i;
+  lines.push(cur.slice(0,k));cur=cur.slice(k);
+ }
+ if(cur.length)lines.push(cur);
+ // The model writes a character a little after it starts, so lines are shown LEAD earlier, but
+ // not in the quiet moment kept before the voice (lead).
+ const from=line=>start+Math.max(line===lines[0]?lead:0,line[0].time-LEAD);
+ return lines.map((line,i)=>{const s=from(line);return {s,e:lines[i+1]?from(lines[i+1]):Math.max(end,s+.8),t:repeatsInHiragana(line.map(c=>c.text).join('')).trim()};}).filter(c=>c.t);
+}
+
 let loading=null;
 self.onmessage=async({data})=>{
  try{
   if(data?.type==='init'){loading??=load();model=await loading;self.postMessage({type:'ready'});}
   else if(data?.type==='reset')resetStream(data.gen);
   else if(data?.type==='words')setWords(data.words||[]);
+  else if(data?.type==='file'&&model)self.postMessage({type:'cues',...await transcribePiece(data)});
   else if(data?.type==='audio'&&model){
    if(data.gen!==S.gen)resetStream(data.gen);
    if(!S.resample||S.rate!==data.rate){S.resample=makeResampler(data.rate);S.rate=data.rate;}

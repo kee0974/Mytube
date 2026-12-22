@@ -62,6 +62,8 @@ function read(store,key,all=false) {return new Promise((resolve,reject)=>{const 
 export const all=()=>read('items',null,true);
 // Compatibility/export helper. Playback uses the Service Worker's range endpoint.
 export async function blob(id){const item=await read('items',id);if(!item||item.pending)return undefined;if(item.storage!=='chunks')return read('media',id);const parts=[];for(let i=0;i<Math.ceil(item.size/item.chunkSize);i++){const row=await read('chunks',[id,i]);if(!row)throw new Error('保存データの一部がありません');parts.push(row.data);}return new Blob(parts,{type:item.mime});}
+// Changes one item without overwriting what was saved meanwhile. False if it no longer exists.
+export async function patch(id,change){let found=false;await mutate(['items'],tx=>{const store=tx.objectStore('items'),r=store.get(id);r.onsuccess=()=>{if(!r.result||r.result.pending)return;found=true;store.put(change(r.result));};});return found;}
 export const put=item=>mutate(['items'],tx=>tx.objectStore('items').put(item));
 export async function add(item,file,onProgress=()=>{},options={}){
  const saved={...item,size:file.size,mime:item.mime||file.type,storage:'chunks',chunkEncoding:'arraybuffer',chunkSize:CHUNK_SIZE,pending:true};
