@@ -7,6 +7,7 @@
 // sentences are run together. Audio never leaves the device; the models are downloaded once
 // into the app's cache (アプリ情報 can delete them).
 import * as ort from 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/ort.wasm.min.mjs';
+import {markQuestions} from './questions.js?v=3.16.0';
 ort.env.wasm.numThreads=1;// GitHub Pages is not cross-origin isolated, so no threads
 ort.env.wasm.wasmPaths='https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/';
 
@@ -85,7 +86,7 @@ const PAD=new Float32Array(SR*0.3);// silence around each piece: the model keeps
 async function decoderOut(m,context){return (await m.decoder.run({y:new ort.Tensor('int64',BigInt64Array.from(context.map(BigInt)),[1,CONTEXT])})).decoder_out;}
 // hold: leave out what was said in the last `hold` seconds. Until a word is finished (and a
 // little after) the model often guesses it, so the line being spoken waits for it.
-async function recognize(m,speech,hold=0){return repeatsInHiragana((await recognizeTimed(m,speech,hold)).map(x=>x.text).join(''));}
+async function recognize(m,speech,hold=0,finished=false){const chars=await recognizeTimed(m,speech,hold);return repeatsInHiragana((finished?markQuestions(chars,speech):chars).map(x=>x.text).join(''));}
 // Onomatopoeia (a repeated pair of kana, こしこし, ゴシゴシ, こシこシ) is written in hiragana.
 const repeatsInHiragana=t=>t.replace(/([ぁ-ゖァ-ヶ]{2})\1+/g,s=>[...s].map(hira).join(''));
 // The characters, with the time (s, from the start of `speech`) each was heard.
@@ -227,7 +228,7 @@ async function pump(){
    // Audio that piled up while busy means the device is behind: then only finish lines.
    const gen=S.gen,behind=S.inputLength>SR*0.5;await runVad(model);if(gen!==S.gen)continue;
    const final=S.finals.shift();
-   if(final){const text=await recognize(model,final.speech);if(gen===S.gen)self.postMessage({type:'text',gen,final:true,text});continue;}
+   if(final){const text=await recognize(model,final.speech,0,true);if(gen===S.gen)self.postMessage({type:'text',gen,final:true,text});continue;}
    // Re-read the utterance every STEP s, or less often on a slow device (1.5× the time the
    // last reading took), so finished lines are never held up and captions keep up with playback.
    if(!behind&&S.speaking&&(S.windows.length-S.sentWindows)*WIN/SR>=Math.max(STEP,1.5*S.partialCost)){
@@ -249,7 +250,7 @@ async function transcribePiece({pcm,rate,start,first,last}){
  const x=S.resample(pcm),cues=[];
  for(let i=0;i<x.length;i+=SR){const part=x.subarray(i,i+SR);S.input.push(part);S.inputLength+=part.length;await runVad(model);}
  if(last){S.input.push(new Float32Array(SR));S.inputLength+=SR;await runVad(model);if(S.speaking)finish(S.windows,S.count);S.speaking=false;S.windows=[];}
- for(const f of S.finals.splice(0))cues.push(...makeCues(await recognizeTimed(model,f.speech),f));
+ for(const f of S.finals.splice(0))cues.push(...makeCues(markQuestions(await recognizeTimed(model,f.speech),f.speech),f));
  return {cues,until:S.base+(S.count-(S.speaking?S.windows.length:S.ring.length))*WIN/SR};
 }
 function makeCues(chars,{start,end,lead}){

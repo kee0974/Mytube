@@ -2,8 +2,9 @@ import {imageThumbnail,videoThumbnail} from './thumbnails.js';
 import {runImportBatch} from './import-batch.js?v=3.6.0';
 import {enableLibraryDrag,validateDrop} from './library-drag.js?v=3.6.0';
 import {formatImportError,importProgress} from './import-status.js?v=3.6.0';
-import * as db from './db.js?v=3.15.1';
-import {audioPieces} from './audio-chunks.js?v=3.15.1';
+import * as db from './db.js?v=3.16.0';
+import {audioPieces} from './audio-chunks.js?v=3.16.0';
+import {withQuestion} from './questions.js?v=3.16.0';
 import {ROOTS,ancestors,descendants,canMove,validName,planMoves} from './model.js?v=3.6.0';
 const $=id=>document.getElementById(id),audio=$('audio'),video=$('video'),ctx=$('canvas').getContext('2d');
 const icons={volume:'<path d="M11 5 6 9H3v6h3l5 4Z M15 8a6 6 0 0 1 0 8M18 5a10 10 0 0 1 0 14"/>',mark:'<path d="M6 21V4m0 0c4-3 8 3 13 0v10c-5 3-9-3-13 0"/>',cc:'<rect x="2" y="5" width="20" height="14" rx="3"/><path d="M10 10a3 3 0 1 0 0 4M18 10a3 3 0 1 0 0 4"/>',play:'<path d="m8 5 11 7-11 7Z" fill="currentColor" stroke="none"/>',pause:'<path d="M8 5v14M16 5v14" stroke-width="4"/>',full:'<path d="M8 3H3v5m13-5h5v5M3 16v5h5m13-5v5h-5"/>',exit:'<path d="M3 8h5V3m8 0v5h5M8 21v-5H3m13 5v-5h5"/>'};
@@ -370,7 +371,7 @@ function fileCaption(){
  if(!cc)return '';const making=job.id===item.id,c=making?job.cues:item.subtitles,t=media.currentTime||0;
  if(making&&t>job.until)return '（ここの字幕はまだ作成中です）';let lo=0,hi=c.length-1,f=-1;
  while(lo<=hi){const mid=(lo+hi)>>1;if(c[mid].s<=t+captionEarly){f=mid;lo=mid+1;}else hi=mid-1;}
- return f>=0&&t<c[f].e?c[f].t:'';
+ return f>=0&&t<c[f].e?withQuestion(c[f].t):'';
 }
 // --- 字幕を作る: the same model as live captions reads the whole saved file ahead of playback, so
 // each line can be shown the moment it is said. Lines can be watched while the rest is being
@@ -385,7 +386,7 @@ function makeSubtitles(id){
 }
 function cancelSubtitles(id){job.queue=job.queue.filter(x=>x!==id);if(job.id===id)job.abort.abort(new DOMException('','AbortError'));}
 function subtitleWorker(signal){
- const w=new Worker(new URL('./transcribe-worker.js?v=3.15.1',import.meta.url),{type:'module'});let waiting;
+ const w=new Worker(new URL('./transcribe-worker.js?v=3.16.0',import.meta.url),{type:'module'});let waiting;
  const fail=e=>{waiting?.reject(e);waiting=null;};
  signal.addEventListener('abort',()=>{w.terminate();fail(signal.reason);});
  w.onerror=()=>fail(Error('AIを準備できませんでした。通信状態を確認してください。'));
@@ -475,7 +476,7 @@ async function setupCapture(){
 }
 function liveWorker(){
  if(live.worker)return live.worker;
- const w=new Worker(new URL('./transcribe-worker.js?v=3.15.1',import.meta.url),{type:'module'});
+ const w=new Worker(new URL('./transcribe-worker.js?v=3.16.0',import.meta.url),{type:'module'});
  w.onerror=()=>{localStorage.removeItem(LIVE_LOADING);stopLiveWorker();live.status='自動字幕を準備できませんでした。通信状態を確認して、字幕ボタンを押し直してください。';};
  w.onmessage=({data})=>{
   if(data.type==='load')live.status='自動字幕を準備中'+(data.total?' '+Math.floor(data.loaded/data.total*100)+'%（初回のみ '+size(data.total)+' をダウンロード）':'…');
