@@ -7,8 +7,8 @@
 // sentences are run together. Audio never leaves the device; the models are downloaded once
 // into the app's cache (アプリ情報 can delete them).
 import * as ort from 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/ort.wasm.min.mjs';
-import {markQuestions,withQuestion} from './questions.js?v=3.18.2';
-import {loadKana,readings,toHiragana} from './kana.js?v=3.18.2';
+import {markQuestions,withQuestion} from './questions.js?v=3.19.0';
+import {loadKana,readings,toHiragana} from './kana.js?v=3.19.0';
 ort.env.wasm.numThreads=1;// GitHub Pages is not cross-origin isolated, so no threads
 ort.env.wasm.wasmPaths='https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/';
 
