@@ -25,3 +25,4 @@ dialog{max-height:85dvh;overflow-y:auto;touch-action:pan-y}#action-body button{t
 @font-face{font-family:Yomogi;src:url(./yomogi.woff2) format('woff2');font-display:swap}
 #caption{font-family:Yomogi,sans-serif;font-size:clamp(20px,2.9vw,30px);line-height:1.7}#caption span{-webkit-text-stroke:.6px currentColor}
 #subtitle-job{display:flex;align-items:center;gap:12px;background:#233e55;border-radius:12px;padding:10px 14px;margin-bottom:16px;font-size:14px;line-height:1.6}#subtitle-job[hidden]{display:none}#subtitle-job span{flex:1}#subtitle-job button{min-height:44px;color:#bfe3ff;flex:none}
+#caption-early{width:100%;height:44px;accent-color:white}
