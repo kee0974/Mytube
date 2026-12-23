@@ -7,8 +7,8 @@
 // sentences are run together. Audio never leaves the device; the models are downloaded once
 // into the app's cache (アプリ情報 can delete them).
 import * as ort from 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/ort.wasm.min.mjs';
-import {markQuestions,withQuestion} from './questions.js?v=3.18.1';
-import {loadKana,readings,toHiragana} from './kana.js?v=3.18.1';
+import {markQuestions,withQuestion} from './questions.js?v=3.18.2';
+import {loadKana,readings,toHiragana} from './kana.js?v=3.18.2';
 ort.env.wasm.numThreads=1;// GitHub Pages is not cross-origin isolated, so no threads
 ort.env.wasm.wasmPaths='https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/';
 
@@ -264,13 +264,54 @@ function evenOut(x,last){
  S.raw=all.slice(ready*WIN);return out;
 }
 const MAX_LINE=34,LEAD=.2;// in kana
+// A sound repeated for long (こしこしこし…) makes the model write a character or two and then
+// nothing, though it reads 1.2 s of the same sound well. So where it wrote nothing for a while,
+// that stretch is read again in short pieces, and kept if they are such repeats.
+const SILENT=1.3,PIECE=1.2;
+const loud=x=>{let s=0;for(let i=0;i<x.length;i++)s+=x[i]*x[i];return Math.sqrt(s/Math.max(1,x.length));};
+function repeatIn(text){
+ const t=[...text].map(hira).join('').replace(/[^ぁ-ゖー]/g,'');let best=null;
+ for(const m of t.matchAll(/(.{2,4}?)\1+|(.)\2{2,}/g))if(!best||m[0].length>best.length)best={unit:m[1]||m[2],length:m[0].length};
+ return best&&best.length>=t.length*.5?{unit:best.unit,count:Math.max(1,Math.round(t.length/best.unit.length))}:null;
+}
+const turns=u=>[...u].map((_,i)=>u.slice(i)+u.slice(0,i));
+async function readRepeats(m,speech,chars){
+ const total=speech.length/SR,level=loud(speech),out=[];if(total<SILENT)return chars;
+ let unit='',rate=0;
+ for(let i=0;i<=chars.length;i++){
+  const from=i?chars[i-1].time:0,to=i<chars.length?chars[i].time:total;if(i)out.push(chars[i-1]);
+  if(to-from<SILENT)continue;
+  // The one to three characters written before it stopped belong to the repeats.
+  let k=out.length;while(k>0&&out.length-k<4&&from-out[k-1].time<.8)k--;
+  const lone=out.length-k<4,start=lone&&out.length>k?Math.max(0,out[k].time-.1):from,found=[];
+  for(let a=start;to-a>.5;){
+   // Cut at the quietest moment near the end of the piece, between two sounds.
+   let b=Math.min(to,a+PIECE);
+   if(to-b>.5){let low=Infinity,at=b;for(let c=b-.15;c<=b+.15;c+=.02){const p=Math.round(c*SR),l=loud(speech.subarray(p-240,p+240));if(l<low){low=l;at=c;}}b=at;}else b=to;
+   const part=speech.subarray(Math.round(a*SR),Math.round(b*SR));
+   if(loud(part)>level*.2){
+    const text=(await recognizeTimed(m,part)).map(c=>c.text).join(''),heard=[...text].map(hira);
+    // Only a bit of the sound that was being repeated: it is still going on.
+    const r=repeatIn(text)||(unit&&heard.length&&heard.every(c=>unit.includes(c))?{unit,count:Math.max(1,Math.round(rate*(b-a)))}:null);
+    if(r){
+     const all=turns(r.unit),word=HOT.map(w=>[...w].map(hira).join('')).find(w=>all.some(u=>w.length%u.length===0&&u.repeat(w.length/u.length)===w));
+     r.unit=word?word.slice(0,r.unit.length):all.includes(unit)?unit:r.unit;unit=r.unit;rate=r.count/(b-a);
+     const text=[...r.unit.repeat(r.count)];text.forEach((c,n)=>found.push({text:c,time:a+(b-a)*n/text.length}));
+    }
+   }
+   a=b;
+  }
+  if(found.length){if(lone)out.length=k;out.push(...found);}
+ }
+ return out.length?out:chars;
+}
 async function transcribePiece({pcm,rate,start,first,last}){
  if(first){resetStream(0);S.file=true;S.base=start;}
  S.resample??=makeResampler(rate);
  const x=evenOut(S.resample(pcm),last),cues=[];
  for(let i=0;i<x.length;i+=SR){const part=x.subarray(i,i+SR);S.input.push(part);S.inputLength+=part.length;await runVad(model);}
  if(last){S.input.push(new Float32Array(SR));S.inputLength+=SR;await runVad(model);if(S.speaking)finish(S.windows,S.count);S.speaking=false;S.windows=[];}
- for(const f of S.finals.splice(0))cues.push(...makeCues(markQuestions(await recognizeTimed(model,f.speech),f.speech),f));
+ for(const f of S.finals.splice(0))cues.push(...makeCues(markQuestions(await readRepeats(model,f.speech,await recognizeTimed(model,f.speech)),f.speech),f));
  return {cues,until:S.base+(S.count-(S.speaking?S.windows.length:S.ring.length))*WIN/SR};
 }
 // Lines are {s,e,t,h,k}: t as recognised, h in hiragana, and k when each character of h is said
