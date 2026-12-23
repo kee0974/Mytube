@@ -105,7 +105,7 @@ async function* mp4Pieces(read,size,{from,seconds,signal}){
  const at=i=>time[i]/scale+shift,total=at(count),PRE=config.mp3?10:4;
  let i=0;while(i<count-1&&at(i+1)<=from)i++;
  while(i<count){
-  let j=i+1;while(j<count&&at(j)-at(i)<seconds)j++;
+  let j=i+1;const length=seconds();while(j<count&&at(j)-at(i)<length)j++;
   const first=Math.max(0,i-PRE),head=config.mp3?0:7;let n=0;for(let k=first;k<j;k++)n+=bytes[k]+head;
   const out=new Uint8Array(n);let p=0;
   for(let k=first;k<j;k++){
@@ -125,7 +125,7 @@ function mp3Frame(h){
 }
 async function* mp3Pieces(read,size,{from,seconds,signal}){
  let o=0;const id3=await read(0,10);if(String.fromCharCode(id3[0],id3[1],id3[2])==='ID3')o=10+(id3[6]<<21|id3[7]<<14|id3[8]<<7|id3[9])+(id3[5]&16?10:0);
- let t=0,frames=[],pre=[],start=0,first=true,bad=0;
+ let t=0,frames=[],pre=[],start=0,first=true,bad=0,length=0;
  const make=()=>{const all=[...pre,...frames];let n=0;for(const f of all)n+=f.length;const out=new Uint8Array(n);n=0;for(const f of all){out.set(f,n);n+=f.length;}return out.buffer;};
  while(o+4<=size){
   if(signal?.aborted)throw signal.reason;
@@ -135,8 +135,8 @@ async function* mp3Pieces(read,size,{from,seconds,signal}){
   if(first){first=false;if(/Xing|Info|VBRI/.test(String.fromCharCode(...data.subarray(4,48))))continue;}
   t+=f.seconds;
   if(t<=from){pre.push(data);if(pre.length>10)pre.shift();start=t;continue;}
-  frames.push(data);
-  if(t-start>=seconds){yield {data:make(),start,end:t,progress:o/size};pre=frames.slice(-10);frames=[];start=t;}
+  if(!frames.length)length=seconds();frames.push(data);
+  if(t-start>=length){yield {data:make(),start,end:t,progress:o/size};pre=frames.slice(-10);frames=[];start=t;}
  }
  if(first)throw Error(UNSUPPORTED);
  if(frames.length)yield {data:make(),start,end:t,progress:1};
@@ -150,9 +150,10 @@ async function decode(data){
  return {pcm,rate:b.sampleRate};
 }
 // Yields {pcm,rate,start,end,progress}: consecutive pieces of the sound from about `from` s.
+// seconds: how long each piece is, or a function asked before each one.
 export async function* audioPieces(url,size,{from=0,seconds=30,signal}={}){
  const read=reader(url,size,signal),mp4=name(await read(0,12),4)==='ftyp';let good=false,failed=0;
- for await(const {data,start,end,progress} of (mp4?mp4Pieces:mp3Pieces)(read,size,{from,seconds,signal})){
+ for await(const {data,start,end,progress} of (mp4?mp4Pieces:mp3Pieces)(read,size,{from,seconds:typeof seconds==='function'?seconds:()=>seconds,signal})){
   signal?.throwIfAborted?.();
   const want=end-start;let pcm,rate;
   try{({pcm,rate}=await decode(data));good=true;failed=0;}

@@ -7,7 +7,7 @@
 // sentences are run together. Audio never leaves the device; the models are downloaded once
 // into the app's cache (アプリ情報 can delete them).
 import * as ort from 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/ort.wasm.min.mjs';
-import {markQuestions} from './questions.js?v=3.16.0';
+import {markQuestions} from './questions.js?v=3.17.0';
 ort.env.wasm.numThreads=1;// GitHub Pages is not cross-origin isolated, so no threads
 ort.env.wasm.wasmPaths='https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/';
 
@@ -56,7 +56,7 @@ function fbank(samples){
 async function fetchCached(url,onBytes){
  const cache=await caches.open(CACHE);
  const hit=await cache.match(url);if(hit){const b=await hit.arrayBuffer();onBytes(b.byteLength,b.byteLength);return b;}
- const res=await fetch(url);if(!res.ok)throw Error('AIのデータをダウンロードできませんでした（'+res.status+'）。');
+ const res=await fetch(url);downloading=true;if(!res.ok)throw Error('AIのデータをダウンロードできませんでした（'+res.status+'）。');
  const total=Number(res.headers.get('content-length'))||0,reader=res.body.getReader(),parts=[];let got=0;
  for(;;){const {done,value}=await reader.read();if(done)break;parts.push(value);got+=value.length;onBytes(got,total||got);}
  const blob=new Blob(parts);parts.length=0;
@@ -64,10 +64,10 @@ async function fetchCached(url,onBytes){
  return blob.arrayBuffer();
 }
 const VAD_URL=new URL('./silero_vad.onnx',import.meta.url).href;
-let model=null;
+let model=null,downloading=false;
 async function load(){
  const sizes={vad:643854,encoder:154670139,decoder:2959337,joiner:2696970,tokens:45754},got={};
- const report=()=>{let loaded=0,total=0;for(const k in sizes){loaded+=got[k]||0;total+=sizes[k];}self.postMessage({type:'load',loaded,total});};
+ const report=()=>{let loaded=0,total=0;for(const k in sizes){loaded+=got[k]||0;total+=sizes[k];}self.postMessage({type:'load',loaded,total,downloading});};
  const opts={executionProviders:['wasm'],graphOptimizationLevel:'all'};
  const tokensText=new TextDecoder().decode(await fetchCached(MODEL_BASE+FILES.tokens,(n)=>{got.tokens=n;report();}));
  const tokens=[];for(const line of tokensText.split('\n')){const m=line.match(/^(.*)[\t ](\d+)$/);if(m)tokens[Number(m[2])]=m[1];}
