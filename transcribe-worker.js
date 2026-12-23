@@ -7,8 +7,8 @@
 // sentences are run together. Audio never leaves the device; the models are downloaded once
 // into the app's cache (アプリ情報 can delete them).
 import * as ort from 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/ort.wasm.min.mjs';
-import {markQuestions,withQuestion} from './questions.js?v=3.18.0';
-import {loadKana,readings,toHiragana} from './kana.js?v=3.18.0';
+import {markQuestions,withQuestion} from './questions.js?v=3.18.1';
+import {loadKana,readings,toHiragana} from './kana.js?v=3.18.1';
 ort.env.wasm.numThreads=1;// GitHub Pages is not cross-origin isolated, so no threads
 ort.env.wasm.wasmPaths='https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/';
 
@@ -186,7 +186,7 @@ function makeResampler(rate){
 const LEVEL=.07,WIN=512,ON=0.3,OFF=0.2,END_SILENCE=0.3,PRE_ROLL=0.3,MAX_UTTERANCE=8,STEP=0.4,HOLD=1;
 const S={gen:0,resample:null,rate:0,input:[],inputLength:0,h:null,c:null,speaking:false,windows:[],probs:[],silent:0,ring:[],finals:[],sentWindows:0,busy:false,level:0,partialCost:0};
 function resetStream(gen){
- Object.assign(S,{gen,resample:null,rate:0,input:[],inputLength:0,h:new Float32Array(128),c:new Float32Array(128),speaking:false,windows:[],probs:[],silent:0,ring:[],finals:[],sentWindows:0,level:LEVEL,file:false,base:0,count:0,lead:0});
+ Object.assign(S,{gen,resample:null,rate:0,input:[],inputLength:0,h:new Float32Array(128),c:new Float32Array(128),speaking:false,windows:[],probs:[],silent:0,ring:[],finals:[],sentWindows:0,level:LEVEL,file:false,raw:new Float32Array(0),base:0,count:0,lead:0});
 }
 resetStream(0);
 const join=ws=>{let n=0;for(const w of ws)n+=w.length;const a=new Float32Array(n);n=0;for(const w of ws){a.set(w,n);n+=w.length;}return a;};
@@ -205,9 +205,11 @@ async function runVad(m){
   const all=join(S.input),w=all.slice(0,WIN);S.input=[all.subarray(WIN)];S.inputLength-=WIN;
   // Quiet voices are raised to a steady level first: the VAD misses them and the model reads
   // them worse (test stream at 1/100 volume: 19% wrong characters without this, 10% with).
+  if(!S.file){// (a file's volume is already evened out)
   let sum=0;for(let i=0;i<WIN;i++)sum+=w[i]*w[i];const rms=Math.sqrt(sum/WIN);
   S.level=rms>S.level?.7*S.level+.3*rms:Math.max(S.level*.99,LEVEL/100);
   const boost=Math.min(100,Math.max(1,LEVEL/S.level));if(boost>1)for(let i=0;i<WIN;i++)w[i]*=boost;
+  }
   const r=await vadStep(m,w);if(gen!==S.gen)return;
   S.h=r.new_h.data;S.c=r.new_c.data;const p=r.prob.data[0];S.count++;
   if(!S.speaking){
@@ -246,11 +248,26 @@ async function pump(){
 // ---- Subtitles for a whole file, made ahead of playback. The page sends the sound in pieces
 // ({type:'file',pcm,rate,start,first,last}) and waits for {type:'cues',cues,until} after each:
 // the finished lines, and the time before which nothing more will come (work can resume there).
+// In a file the volume can be evened out from what comes after each moment as well as before it.
+// Live, the level falls slowly after something loud, and soft or whispered lines soon after it are
+// missed (nearly all of them, in a test with lines 20-40 dB apart). Here the level is followed
+// both forwards and backwards in time and the lower of the two is used, so it is already right
+// when the soft line starts, yet stays steady through the pauses inside a line.
+const LOOK=3,FALL=.97;// s of sound needed after each moment; how the level falls per window (32 ms)
+const follow=(level,rms)=>rms>level?.7*level+.3*rms:Math.max(level*FALL,LEVEL/100);
+function evenOut(x,last){
+ const all=join([S.raw,x]),total=Math.floor(all.length/WIN),ready=last?total:Math.max(0,total-Math.ceil(LOOK*SR/WIN)),levels=new Float32Array(total);
+ const rms=levels.map((_,k)=>{let sum=0;for(let i=k*WIN;i<(k+1)*WIN;i++)sum+=all[i]*all[i];return Math.sqrt(sum/WIN);});
+ for(let k=total-1,level=LEVEL/100;k>=0;k--)levels[k]=level=follow(level,rms[k]);
+ const out=all.slice(0,ready*WIN);
+ for(let k=0;k<ready;k++){S.level=follow(S.level,rms[k]);const boost=Math.max(1,LEVEL/Math.min(S.level,levels[k]));for(let i=k*WIN;i<(k+1)*WIN;i++)out[i]*=boost;}
+ S.raw=all.slice(ready*WIN);return out;
+}
 const MAX_LINE=34,LEAD=.2;// in kana
 async function transcribePiece({pcm,rate,start,first,last}){
  if(first){resetStream(0);S.file=true;S.base=start;}
  S.resample??=makeResampler(rate);
- const x=S.resample(pcm),cues=[];
+ const x=evenOut(S.resample(pcm),last),cues=[];
  for(let i=0;i<x.length;i+=SR){const part=x.subarray(i,i+SR);S.input.push(part);S.inputLength+=part.length;await runVad(model);}
  if(last){S.input.push(new Float32Array(SR));S.inputLength+=SR;await runVad(model);if(S.speaking)finish(S.windows,S.count);S.speaking=false;S.windows=[];}
  for(const f of S.finals.splice(0))cues.push(...makeCues(markQuestions(await recognizeTimed(model,f.speech),f.speech),f));
