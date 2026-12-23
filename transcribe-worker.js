@@ -7,7 +7,8 @@
 // sentences are run together. Audio never leaves the device; the models are downloaded once
 // into the app's cache (アプリ情報 can delete them).
 import * as ort from 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/ort.wasm.min.mjs';
-import {markQuestions} from './questions.js?v=3.17.0';
+import {markQuestions,withQuestion} from './questions.js?v=3.18.0';
+import {loadKana,readings,toHiragana} from './kana.js?v=3.18.0';
 ort.env.wasm.numThreads=1;// GitHub Pages is not cross-origin isolated, so no threads
 ort.env.wasm.wasmPaths='https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/';
 
@@ -65,6 +66,7 @@ async function fetchCached(url,onBytes){
 }
 const VAD_URL=new URL('./silero_vad.onnx',import.meta.url).href;
 let model=null,downloading=false;
+const kanaDictionary=()=>loadKana(new URL('./kana.bin?v=1',import.meta.url).href,url=>fetchCached(url,()=>{}));
 async function load(){
  const sizes={vad:643854,encoder:154670139,decoder:2959337,joiner:2696970,tokens:45754},got={};
  const report=()=>{let loaded=0,total=0;for(const k in sizes){loaded+=got[k]||0;total+=sizes[k];}self.postMessage({type:'load',loaded,total,downloading});};
@@ -78,6 +80,7 @@ async function load(){
  let encoderBytes=await fetchCached(MODEL_BASE+FILES.encoder,(n)=>{got.encoder=n;report();});
  const encoder=await ort.InferenceSession.create(new Uint8Array(encoderBytes),opts);encoderBytes=null;
  const ids=new Map(tokens.map((t,i)=>[t,i]));
+ await kanaDictionary().catch(()=>{});// without it, lines keep their kanji
  return {vad,encoder,decoder,joiner,tokens,ids};
 }
 
@@ -86,7 +89,7 @@ const PAD=new Float32Array(SR*0.3);// silence around each piece: the model keeps
 async function decoderOut(m,context){return (await m.decoder.run({y:new ort.Tensor('int64',BigInt64Array.from(context.map(BigInt)),[1,CONTEXT])})).decoder_out;}
 // hold: leave out what was said in the last `hold` seconds. Until a word is finished (and a
 // little after) the model often guesses it, so the line being spoken waits for it.
-async function recognize(m,speech,hold=0,finished=false){const chars=await recognizeTimed(m,speech,hold);return repeatsInHiragana((finished?markQuestions(chars,speech):chars).map(x=>x.text).join(''));}
+async function recognize(m,speech,hold=0,finished=false){const chars=await recognizeTimed(m,speech,hold);return toHiragana((finished?markQuestions(chars,speech):chars).map(x=>x.text).join(''));}
 // Onomatopoeia (a repeated pair of kana, こしこし, ゴシゴシ, こシこシ) is written in hiragana.
 const repeatsInHiragana=t=>t.replace(/([ぁ-ゖァ-ヶ]{2})\1+/g,s=>[...s].map(hira).join(''));
 // The characters, with the time (s, from the start of `speech`) each was heard.
@@ -243,7 +246,7 @@ async function pump(){
 // ---- Subtitles for a whole file, made ahead of playback. The page sends the sound in pieces
 // ({type:'file',pcm,rate,start,first,last}) and waits for {type:'cues',cues,until} after each:
 // the finished lines, and the time before which nothing more will come (work can resume there).
-const MAX_LINE=32,LEAD=.2;
+const MAX_LINE=34,LEAD=.2;// in kana
 async function transcribePiece({pcm,rate,start,first,last}){
  if(first){resetStream(0);S.file=true;S.base=start;}
  S.resample??=makeResampler(rate);
@@ -253,19 +256,35 @@ async function transcribePiece({pcm,rate,start,first,last}){
  for(const f of S.finals.splice(0))cues.push(...makeCues(markQuestions(await recognizeTimed(model,f.speech),f.speech),f));
  return {cues,until:S.base+(S.count-(S.speaking?S.windows.length:S.ring.length))*WIN/SR};
 }
+// Lines are {s,e,t,h,k}: t as recognised, h in hiragana, and k when each character of h is said
+// (1/100 s after s), so that it can be written on screen along with the voice.
 function makeCues(chars,{start,end,lead}){
+ const units=chars.flatMap(c=>[...c.text].flatMap(x=>x.split('')).map(ch=>({ch,time:c.time}))),text=units.map(u=>u.ch).join('');
+ const words=readings(text).map(w=>({text:text.slice(w.from,w.to),kana:[...w.kana],time:units[w.from].time,next:units[w.to]?.time??Infinity}));
  // Split long pieces at the longest pause in the second half of each MAX_LINE characters.
- const lines=[];let cur=[];
- for(const c of chars){
-  cur.push(c);if(cur.length<=MAX_LINE)continue;
-  let k=cur.length>>1;for(let i=k;i<cur.length;i++)if(cur[i].time-cur[i-1].time>cur[k].time-cur[k-1].time)k=i;
+ const lines=[],length=ws=>ws.reduce((n,w)=>n+w.kana.length,0);let cur=[];
+ for(const w of words){
+  cur.push(w);if(cur.length<3||length(cur)<=MAX_LINE)continue;
+  // Not before a particle or ending (に, ます): that belongs to the word before it.
+  const gap=i=>/^([ぁ-ゖ]{1,2}|ました|でした|[？?、。！])$/.test(cur[i].text)?-1:cur[i].time-cur[i-1].time;
+  let k=cur.length>>1;for(let i=k;i<cur.length;i++)if(gap(i)>gap(k))k=i;
   lines.push(cur.slice(0,k));cur=cur.slice(k);
  }
  if(cur.length)lines.push(cur);
  // The model writes a character a little after it starts, so lines are shown LEAD earlier, but
  // not in the quiet moment kept before the voice (lead).
  const from=line=>start+Math.max(line===lines[0]?lead:0,line[0].time-LEAD);
- return lines.map((line,i)=>{const s=from(line);return {s,e:lines[i+1]?from(lines[i+1]):Math.max(end,s+.8),t:repeatsInHiragana(line.map(c=>c.text).join('')).trim()};}).filter(c=>c.t);
+ return lines.map((line,i)=>{
+  const s=from(line),k=[];
+  for(const w of line){const each=Math.min(.18,(w.next-w.time)/w.kana.length);w.kana.forEach((_,n)=>k.push(Math.max(k.length?k.at(-1)+6:0,Math.round((start+w.time-LEAD+each*n-s)*100))));}
+  return {s,e:lines[i+1]?from(lines[i+1]):Math.max(end,s+.8),t:repeatsInHiragana(line.map(w=>w.text).join('')),h:line.map(w=>w.kana.join('')).join(''),k};
+ }).filter(c=>c.t.trim());
+}
+// Lines that came without them (subtitle files, or saved by an older version) get h, and k
+// spread at an ordinary talking speed.
+async function addKana(cues){
+ await kanaDictionary();
+ return cues.map(c=>{if(c.h)return c;const h=[...toHiragana(withQuestion(c.t))],each=Math.min(.14,Math.max(.3,c.e-c.s-.2)/h.length);return {...c,h:h.join(''),k:h.map((_,i)=>Math.round(each*i*100))};});
 }
 
 let loading=null;
@@ -274,6 +293,7 @@ self.onmessage=async({data})=>{
   if(data?.type==='init'){loading??=load();model=await loading;self.postMessage({type:'ready'});}
   else if(data?.type==='reset')resetStream(data.gen);
   else if(data?.type==='words')setWords(data.words||[]);
+  else if(data?.type==='kana')self.postMessage({type:'cues',cues:await addKana(data.cues)});
   else if(data?.type==='file'&&model)self.postMessage({type:'cues',...await transcribePiece(data)});
   else if(data?.type==='audio'&&model){
    if(data.gen!==S.gen)resetStream(data.gen);
